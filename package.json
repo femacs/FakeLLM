@@ -2,6 +2,7 @@
   "name": "@femacs/fakellm",
   "version": "0.1.0",
   "private": true,
+  "license": "1PL-1.0",
   "type": "module",
   "description": "Multi-provider LLM API simulator (OpenAI, Anthropic, Gemini, DeepSeek) with fault injection, MCP control, and external AI agent bridges — written in Eliscript",
   "bin": {

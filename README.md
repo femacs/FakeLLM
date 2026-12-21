@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Protocols-OpenAI%20%7C%20Anthropic%20%7C%20Gemini%20%7C%20DeepSeek-0284C7?style=flat-square" alt="Protocols">
     <img src="https://img.shields.io/badge/Driving-Virtual%20%7C%20MCP%20%7C%20Open%20Driver-0D9488?style=flat-square" alt="Driving Modes">
     <img src="https://img.shields.io/badge/Runtime-Bun%20%7C%20Node%2024%2B-4B5563?style=flat-square" alt="Runtime">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-1PL--1.0-4B5563?style=flat-square" alt="License 1PL-1.0"></a>
   </p>
 
   <p>
@@ -119,3 +120,7 @@ make clean   # Remove build artifacts
 ```
 
 Source lives in `src/*.eli` and `tests/*.eli`. Generated `dist/` artifacts are never committed.
+
+## License
+
+Licensed under the **[One Public License v1.0 (1PL)](LICENSE)**.
