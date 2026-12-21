@@ -116,8 +116,17 @@
                           :signature ""
                           :tool_calls (js-array)
                           :tool_call_id (get tr :tool_call_id)
-                          :images images)))
-                    (setq ri (1+ ri))))
+                          :images (js-array))))
+                    (setq ri (1+ ri)))
+                  (when (or (> (js-length texts) 0) (> (js-length images) 0))
+                    (js-call msgs :push
+                      (js-object
+                        :role role
+                        :text (js-call texts :join "\n")
+                        :thinking ""
+                        :signature ""
+                        :tool_calls (js-array)
+                        :images images))))
               (js-call msgs :push
                 (js-object
                   :role role
@@ -191,6 +200,8 @@
                     (let ((tc (aref tcs ti)))
                       (js-call blocks :push (js-object :type "tool_use" :id (get tc :id) :name (get tc :name) :input (get tc :arguments_obj))))
                     (setq ti (1+ ti))))
+                (when (= (js-length blocks) 0)
+                  (js-call blocks :push (js-object :type "text" :text "")))
                 (write-json res 200
                   (js-object
                     :id msg-id
@@ -289,17 +300,28 @@
                       (write-sse-event res "content_block_start"
                         (js-object :type "content_block_start" :index block-idx
                           :content_block (js-object :type "tool_use" :id (get tc :id) :name (get tc :name) :input (js-object))))
+                      (setq sent-chunks (1+ sent-chunks))
                       (while (and (not aborted) (< pi (js-length arg-parts)))
-                        (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
-                        (write-sse-event res "content_block_delta"
-                          (js-object :type "content_block_delta" :index block-idx
-                            :delta (js-object :type "input_json_delta" :partial_json (aref arg-parts pi))))
+                        (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                          (await (sleep-ms 10))
+                          (destroy-stream-socket res)
+                          (setq aborted t))
+                        (unless aborted
+                          (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                          (write-sse-event res "content_block_delta"
+                            (js-object :type "content_block_delta" :index block-idx
+                              :delta (js-object :type "input_json_delta" :partial_json (aref arg-parts pi))))
+                          (setq sent-chunks (1+ sent-chunks)))
                         (setq pi (1+ pi)))
                       (unless aborted
                         (write-sse-event res "content_block_stop"
                           (js-object :type "content_block_stop" :index block-idx))
                         (setq block-idx (1+ block-idx))))
                     (setq ti (1+ ti)))))
+              (unless aborted
+                (when (= stream-fault "mid-stream-drop")
+                  (destroy-stream-socket res)
+                  (setq aborted t)))
               (unless aborted
                 (write-sse-event res "message_delta"
                   (js-object :type "message_delta"

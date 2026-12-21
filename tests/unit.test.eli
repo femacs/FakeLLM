@@ -4,10 +4,11 @@
   (import "../src/util.eli" truthy? estimate-tokens chunk-string safe-json-parse
           normalize-headers extract-api-key sha256-hex)
   (import "../src/types.eli" make-canonical-request normalize-fault normalize-plan
-          normalize-tool-calls resolve-usage openai-models-response gemini-models-response)
+          normalize-tool-calls resolve-usage find-model deterministic-embedding
+          openai-models-response gemini-models-response)
   (import "../src/store.eli" create-store next-step-counts add-rule match-rule
           cache-lookup-and-update register-driver list-drivers unregister-driver
-          reset-store set-global-fault consume-global-fault)
+          record-request export-scenario reset-store set-global-fault consume-global-fault)
   (import "../src/driver.eli" parse-external-output)
   (import "../src/main.eli" parse-args format-connect-snippet)
   (import "../src/mcp.eli" MCP_TOOLS handle-jsonrpc)
@@ -112,8 +113,52 @@
     (let ((snippet (format-connect-snippet "pi" "127.0.0.1" 9090)))
       (js-call assert :ok (js-call snippet :includes "X-FakeLLM-Simulated: true"))
       (js-call assert :ok (js-call snippet :includes "http://127.0.0.1:9090/mcp")))
-    (js-call assert :equal (js-length MCP_TOOLS) 14)
+    (js-call assert :equal (js-length MCP_TOOLS) 15)
     (let* ((store (create-store))
            (err-reply (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 9 :method "nonexistent/method")))))
       (js-call assert :equal (get (get err-reply :error) :code) -32601))))
+
+  (test "find-model, deterministic unit-norm embeddings, CLI validation, export-scenario, MCP negotiation" (async ()
+    ;; find-model
+    (js-call assert :equal (get (find-model "gpt-4.1") :id) "gpt-4.1")
+    (js-call assert :equal (find-model "does-not-exist") nil)
+    ;; deterministic-embedding exact dims & unit L2 norm
+    (let ((e1 (deterministic-embedding "abc" 64))
+          (e2 (deterministic-embedding "abc" 64))
+          (sum-sq 0)
+          (i 0))
+      (js-call assert :equal (js-length e1) 64)
+      (js-call assert :deepEqual e1 e2)
+      (while (< i 64)
+        (let ((v (aref e1 i)))
+          (setq sum-sq (+ sum-sq (* v v))))
+        (setq i (1+ i)))
+      (js-call assert :ok (< (Math/abs (- (Math/sqrt sum-sq) 1.0)) 0.01)))
+    ;; parse-args validation & smoke subcommand
+    (js-call assert :equal (get (parse-args (js-array "smoke")) :command) "smoke")
+    (js-call assert :throws (lambda () (parse-args (js-array "--unknown-flag"))))
+    (js-call assert :throws (lambda () (parse-args (js-array "--port" "99999"))))
+    (js-call assert :throws (lambda () (parse-args (js-array "--mode" "invalid"))))
+    ;; tailored connect snippets without private repo refs
+    (let ((s-cc (format-connect-snippet "claude-code" "127.0.0.1" 8787))
+          (s-oa (format-connect-snippet "openai-sdk" "127.0.0.1" 8787)))
+      (js-call assert :ok (js-call s-cc :includes "ANTHROPIC_BASE_URL"))
+      (js-call assert :ok (js-call s-oa :includes "new OpenAI")))
+    ;; export-scenario queue & rules
+    (let ((store (create-store)))
+      (let ((req (make-canonical-request (js-object :provider "openai" :model "gpt-4.1" :messages (js-array (js-object :role "user" :text "q"))))))
+        (next-step-counts store req)
+        (record-request store req (normalize-plan (js-object :text "ans")) 200 10))
+      (let ((eq (export-scenario store (js-object :format "queue")))
+            (er (export-scenario store (js-object :format "rules"))))
+        (js-call assert :equal (js-length (get eq :queue)) 1)
+        (js-call assert :equal (js-length (get er :rules)) 1)))
+    ;; MCP initialize version negotiation
+    (let* ((store (create-store))
+           (r1 (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 1 :method "initialize" :params (js-object :protocolVersion "2024-11-05")))))
+           (r2 (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 2 :method "initialize" :params (js-object :protocolVersion "2025-03-26")))))
+           (r3 (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 3 :method "initialize" :params (js-object :protocolVersion "1999-01-01"))))))
+      (js-call assert :equal (get (get r1 :result) :protocolVersion) "2024-11-05")
+      (js-call assert :equal (get (get r2 :result) :protocolVersion) "2025-03-26")
+      (js-call assert :equal (get (get r3 :result) :protocolVersion) "2025-03-26"))))
 )

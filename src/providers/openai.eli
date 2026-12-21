@@ -104,6 +104,10 @@
           :messages msgs
           :tools tools
           :reasoning_effort (if (present? (get body :reasoning_effort)) (get body :reasoning_effort) nil)
+          :response_format (let ((rf (get body :response_format)))
+                             (if (and (present? rf) (= (value-type rf) "object") (present? (get rf :type)))
+                                 (as-string (get rf :type))
+                               (if (= (value-type rf) "string") rf nil)))
           :max_tokens (or (get body :max_completion_tokens) (get body :max_tokens))
           :temperature (get body :temperature)
           :raw_headers headers
@@ -337,6 +341,11 @@
           :messages msgs
           :tools tools
           :reasoning_effort effort
+          :response_format (let* ((txt-cfg (get body :text))
+                                  (fmt (and (present? txt-cfg) (get txt-cfg :format))))
+                             (if (and (present? fmt) (present? (get fmt :type)))
+                                 (as-string (get fmt :type))
+                               nil))
           :max_tokens (get body :max_output_tokens)
           :temperature (get body :temperature)
           :raw_headers headers
@@ -391,10 +400,13 @@
                    (stream-fault (if (present? fault) (get fault :stream_fault) nil))
                    (drop-after (if (present? fault) (or (get fault :drop_after_chunks) 1) 1))
                    (sent-chunks 0)
+                   (out-idx 0)
                    (aborted false))
               (start-sse res)
               (write-sse-event res "response.created"
                 (js-object :type "response.created" :response (js-object :id resp-id :status "in_progress" :model model)))
+              (write-sse-event res "response.in_progress"
+                (js-object :type "response.in_progress" :response (js-object :id resp-id :status "in_progress" :model model)))
               (setq sent-chunks (1+ sent-chunks))
               (when (and (not aborted) (> (js-length reasoning) 0))
                 (let ((parts (chunk-string reasoning chunk-size))
@@ -407,9 +419,11 @@
                     (unless aborted
                       (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
                       (write-sse-event res "response.reasoning_summary_text.delta"
-                        (js-object :type "response.reasoning_summary_text.delta" :delta (aref parts i)))
+                        (js-object :type "response.reasoning_summary_text.delta" :output_index out-idx :delta (aref parts i)))
                       (setq sent-chunks (1+ sent-chunks)))
-                    (setq i (1+ i)))))
+                    (setq i (1+ i))))
+                (unless aborted
+                  (setq out-idx (1+ out-idx))))
               (when (and (not aborted) (= stream-fault "malformed-json"))
                 (js-call res :write "data: {broken_json\n\n")
                 (js-call res :end)
@@ -420,8 +434,16 @@
                 (js-call res :end)
                 (setq aborted t))
               (when (and (not aborted) (> (js-length text) 0))
-                (let ((parts (chunk-string text chunk-size))
+                (let ((msg-id (new-id "msg"))
+                      (msg-idx out-idx)
+                      (parts (chunk-string text chunk-size))
                       (i 0))
+                  (write-sse-event res "response.output_item.added"
+                    (js-object :type "response.output_item.added" :output_index msg-idx
+                      :item (js-object :id msg-id :type "message" :role "assistant" :status "in_progress" :content (js-array))))
+                  (write-sse-event res "response.content_part.added"
+                    (js-object :type "response.content_part.added" :item_id msg-id :output_index msg-idx :content_index 0
+                      :part (js-object :type "output_text" :text "")))
                   (while (and (not aborted) (< i (js-length parts)))
                     (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
                       (await (sleep-ms 10))
@@ -430,29 +452,57 @@
                     (unless aborted
                       (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
                       (write-sse-event res "response.output_text.delta"
-                        (js-object :type "response.output_text.delta" :delta (aref parts i)))
+                        (js-object :type "response.output_text.delta" :item_id msg-id :output_index msg-idx :content_index 0 :delta (aref parts i)))
                       (setq sent-chunks (1+ sent-chunks)))
-                    (setq i (1+ i)))))
+                    (setq i (1+ i)))
+                  (unless aborted
+                    (let ((done-part (js-object :type "output_text" :text text)))
+                      (write-sse-event res "response.output_text.done"
+                        (js-object :type "response.output_text.done" :item_id msg-id :output_index msg-idx :content_index 0 :text text))
+                      (write-sse-event res "response.content_part.done"
+                        (js-object :type "response.content_part.done" :item_id msg-id :output_index msg-idx :content_index 0 :part done-part))
+                      (write-sse-event res "response.output_item.done"
+                        (js-object :type "response.output_item.done" :output_index msg-idx
+                          :item (js-object :id msg-id :type "message" :role "assistant" :status "completed" :content (js-array done-part)))))
+                    (setq out-idx (1+ out-idx)))))
               (when (and (not aborted) (> (js-length tcs) 0))
                 (let ((ti 0))
                   (while (and (not aborted) (< ti (js-length tcs)))
                     (let* ((tc (aref tcs ti))
+                           (fc-id (new-id "fc"))
+                           (fc-idx out-idx)
                            (arg-str (if (truthy? (get tc :invalid_json)) "{broken" (get tc :arguments_json)))
                            (arg-parts (chunk-string arg-str (Math/max 16 chunk-size)))
                            (pi 0))
                       (write-sse-event res "response.output_item.added"
-                        (js-object :type "response.output_item.added" :output_index ti
-                          :item (js-object :type "function_call" :id (new-id "fc") :call_id (get tc :id)
+                        (js-object :type "response.output_item.added" :output_index fc-idx
+                          :item (js-object :type "function_call" :id fc-id :call_id (get tc :id)
                                   :name (get tc :name) :arguments "")))
+                      (setq sent-chunks (1+ sent-chunks))
                       (while (and (not aborted) (< pi (js-length arg-parts)))
-                        (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
-                        (write-sse-event res "response.function_call_arguments.delta"
-                          (js-object :type "response.function_call_arguments.delta" :output_index ti :delta (aref arg-parts pi)))
+                        (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                          (await (sleep-ms 10))
+                          (destroy-stream-socket res)
+                          (setq aborted t))
+                        (unless aborted
+                          (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                          (write-sse-event res "response.function_call_arguments.delta"
+                            (js-object :type "response.function_call_arguments.delta" :output_index fc-idx :delta (aref arg-parts pi)))
+                          (setq sent-chunks (1+ sent-chunks)))
                         (setq pi (1+ pi)))
                       (unless aborted
                         (write-sse-event res "response.function_call_arguments.done"
-                          (js-object :type "response.function_call_arguments.done" :output_index ti :arguments arg-str))))
+                          (js-object :type "response.function_call_arguments.done" :output_index fc-idx :arguments arg-str))
+                        (write-sse-event res "response.output_item.done"
+                          (js-object :type "response.output_item.done" :output_index fc-idx
+                            :item (js-object :type "function_call" :id fc-id :call_id (get tc :id)
+                                    :name (get tc :name) :arguments arg-str)))
+                        (setq out-idx (1+ out-idx))))
                     (setq ti (1+ ti)))))
+              (unless aborted
+                (when (= stream-fault "mid-stream-drop")
+                  (destroy-stream-socket res)
+                  (setq aborted t)))
               (unless aborted
                 (write-sse-event res "response.completed"
                   (js-object :type "response.completed"

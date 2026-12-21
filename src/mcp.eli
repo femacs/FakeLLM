@@ -4,9 +4,10 @@
           read-body write-json)
   (import "./store.eli" status-snapshot list-requests get-request list-pending
           wait-pending resolve-pending enqueue-item add-rule set-global-fault
-          register-driver load-scenario-object reset-store)
+          register-driver load-scenario-object export-scenario reset-store)
 
-  (defconst MCP_PROTOCOL_VERSION "2024-11-05")
+  (defconst MCP_PROTOCOL_VERSION "2025-03-26")
+  (defconst SUPPORTED_MCP_VERSIONS (js-array "2024-11-05" "2025-03-26" "2025-06-18"))
 
   (defconst MCP_TOOLS
     (js-array
@@ -98,14 +99,20 @@
                                      :role (js-object :type "string")
                                      :notes (js-object :type "string"))))
       (js-object :name "fakellm_load_scenario"
-        :description "Load a full scenario JSON object (mode, rules, queue, fault, api_key) at runtime."
+        :description "Load a full scenario JSON object (mode, replace, rules, queue, fault, api_key) at runtime."
         :inputSchema (js-object :type "object"
                        :properties (js-object
                                      :mode (js-object :type "string")
+                                     :replace (js-object :type "boolean")
                                      :api_key (js-object :type "string")
                                      :rules (js-object :type "array")
                                      :queue (js-object :type "array")
                                      :fault (js-object :type "object"))))
+      (js-object :name "fakellm_export_scenario"
+        :description "Export captured request/response history as a replayable scenario JSON object (queue or rules format)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :format (js-object :type "string" :enum (js-array "queue" "rules")))))
       (js-object :name "fakellm_connect_info"
         :description "Return policy-compliant local loopback client & MCP driver connection info for an AI tool (no vendor credentials or underlying model required)."
         :inputSchema (js-object :type "object"
@@ -172,6 +179,8 @@
         ((= name "fakellm_load_scenario")
          (load-scenario-object store a)
          (tool-result (status-snapshot store)))
+        ((= name "fakellm_export_scenario")
+         (tool-result (export-scenario store a)))
         ((= name "fakellm_connect_info")
          (let* ((tool (str-lower (as-string (get a :tool) "generic")))
                 (base (let ((u (as-string (get store :base_url) "")))
@@ -209,13 +218,17 @@
         ((or (= method "notifications/initialized") (= method "initialized"))
          nil)
         ((= method "initialize")
-         (js-object
-           :jsonrpc "2.0"
-           :id id
-           :result (js-object
-                     :protocolVersion MCP_PROTOCOL_VERSION
-                     :capabilities (js-object :tools (js-object))
-                     :serverInfo (js-object :name "fakellm" :version "0.1.0"))))
+         (let* ((req-ver (as-string (get params :protocolVersion) ""))
+                (neg-ver (if (js-call SUPPORTED_MCP_VERSIONS :includes req-ver)
+                             req-ver
+                           MCP_PROTOCOL_VERSION)))
+           (js-object
+             :jsonrpc "2.0"
+             :id id
+             :result (js-object
+                       :protocolVersion neg-ver
+                       :capabilities (js-object :tools (js-object))
+                       :serverInfo (js-object :name "fakellm" :version "0.1.0")))))
         ((= method "ping")
          (js-object :jsonrpc "2.0" :id id :result (js-object)))
         ((= method "tools/list")
@@ -233,20 +246,37 @@
         (t nil))))
 
   (defasync handle-mcp-http (store req res)
-    (let* ((raw (await (read-body req)))
-           (msg (safe-json-parse raw nil)))
-      (if (not (present? msg))
-          (write-json res 400 (js-object :jsonrpc "2.0" :id nil :error (js-object :code -32700 :message "Parse error")))
-        (let ((reply (await (handle-jsonrpc store msg))))
-          (if (present? reply)
-              (write-json res 200 reply)
-            (progn
-              (put res :statusCode 202)
-              (js-call res :end)))))))
+    (let ((method (str-lower (as-string (get req :method) "GET"))))
+      (cond
+        ((= method "get")
+         (write-json res 405
+           (js-object :jsonrpc "2.0" :id nil
+             :error (js-object :code -32000 :message "Method Not Allowed: POST JSON-RPC requests to /mcp"))
+           (js-object "Allow" "POST, DELETE, OPTIONS")))
+        ((= method "delete")
+         (write-json res 200 (js-object :ok t)))
+        (t
+         (let* ((raw (await (read-body req)))
+                (msg (safe-json-parse raw nil)))
+           (if (not (present? msg))
+               (write-json res 400 (js-object :jsonrpc "2.0" :id nil :error (js-object :code -32700 :message "Parse error")))
+             (let ((reply (await (handle-jsonrpc store msg))))
+               (if (present? reply)
+                   (write-json res 200 reply)
+                 (progn
+                   (put res :statusCode 202)
+                   (js-call res :end))))))))))
 
   (defun start-mcp-stdio (store &rest __opt)
     (let* ((remote-url (if (undefined? (aref __opt 0)) nil (aref __opt 0)))
+           (on-close (if (and (present? (aref __opt 1)) (= (value-type (aref __opt 1)) "function"))
+                         (aref __opt 1)
+                       nil))
            (rl (createInterface (js-object :input (get globalThis.process :stdin) :terminal false))))
+      (js-call rl :on "close"
+        (lambda ()
+          (when (present? on-close)
+            (funcall on-close))))
       (js-call rl :on "line"
         (lambda (line)
           (let ((trimmed (js-call line :trim)))
@@ -256,20 +286,32 @@
                     (js-call (get globalThis.process :stdout) :write
                       (str (JSON/stringify (js-object :jsonrpc "2.0" :id nil :error (js-object :code -32700 :message "Parse error"))) "\n"))
                   (if (present? remote-url)
-                      (let ((target (str (js-call remote-url :replace (new globalThis.RegExp "/+$") "") "/mcp")))
+                      (let ((target (str (js-call remote-url :replace (new globalThis.RegExp "/+$") "") "/mcp"))
+                            (msg-id (if (undefined? (get msg :id)) nil (get msg :id))))
                         (js-call
-                          (globalThis.fetch target
-                            (js-object
-                              :method "POST"
-                              :headers (js-object "Content-Type" "application/json")
-                              :body trimmed))
-                          :then
-                          (lambda (resp)
-                            (when (not (= (get resp :status) 202))
-                              (js-call (js-call resp :text) :then
-                                (lambda (txt)
-                                  (when (> (js-length (js-call txt :trim)) 0)
-                                    (js-call (get globalThis.process :stdout) :write (str (js-call txt :trim) "\n")))))))))
+                          (js-call
+                            (globalThis.fetch target
+                              (js-object
+                                :method "POST"
+                                :headers (js-object "Content-Type" "application/json")
+                                :body trimmed))
+                            :then
+                            (lambda (resp)
+                              (when (not (= (get resp :status) 202))
+                                (js-call (js-call resp :text) :then
+                                  (lambda (txt)
+                                    (when (> (js-length (js-call txt :trim)) 0)
+                                      (js-call (get globalThis.process :stdout) :write (str (js-call txt :trim) "\n"))))))))
+                          :catch
+                          (lambda (err)
+                            (when (present? msg-id)
+                              (js-call (get globalThis.process :stdout) :write
+                                (str (JSON/stringify
+                                       (js-object
+                                         :jsonrpc "2.0"
+                                         :id msg-id
+                                         :error (js-object :code -32000 :message (str "Upstream MCP error: " (or (get err :message) (str err))))))
+                                     "\n"))))))
                     (js-call (handle-jsonrpc store msg) :then
                       (lambda (reply)
                         (when (present? reply)

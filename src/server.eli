@@ -2,11 +2,14 @@
   (import "node:http" createServer)
   (import "./util.eli" truthy? present? as-string str-lower str-starts-with?
           now-ms safe-json-parse read-body normalize-headers set-cors-headers write-json)
-  (import "./types.eli" openai-models-response gemini-models-response estimate-messages-tokens)
-  (import "./store.eli" create-store next-step-counts record-request cache-lookup-and-update)
+  (import "./types.eli" find-model openai-models-response gemini-models-response
+          openai-embeddings-response estimate-messages-tokens make-canonical-request)
+  (import "./store.eli" create-store next-step-counts record-request cache-lookup-and-update
+          status-snapshot close-store)
   (import "./driver.eli" resolve-response)
   (import "./admin.eli" handle-admin)
   (import "./mcp.eli" handle-mcp-http)
+  (import "./util.eli" extract-api-key sleep-ms)
   (import "./providers/openai.eli" parse-chat-request write-chat-response
           parse-responses-request write-responses-response write-openai-error)
   (import "./providers/anthropic.eli" parse-messages-request write-messages-response
@@ -17,10 +20,35 @@
           write-deepseek-error)
 
   (defun match-gemini-path (pathname)
-    (let ((re (new globalThis.RegExp "^(?:/gemini)?/v1(?:beta)?/models/([^/:]+):(generateContent|streamGenerateContent)$")))
+    (let ((re (new globalThis.RegExp "^(?:/gemini)?/v1(?:beta)?/models/([^/:]+):(generateContent|streamGenerateContent|countTokens)$")))
       (let ((m (js-call re :exec pathname)))
         (if (present? m)
             (js-object :model (globalThis.decodeURIComponent (aref m 1)) :action (aref m 2))
+          nil))))
+
+  (defun match-model-id-path (pathname)
+    (let ((re (new globalThis.RegExp "^(?:/(?:openai|deepseek|anthropic))?/v1/models/([^/]+)$")))
+      (let ((m (js-call re :exec pathname)))
+        (if (present? m)
+            (globalThis.decodeURIComponent (aref m 1))
+          nil))))
+
+  (defasync read-json-body (req res err-fn)
+    (try
+      (let* ((raw (await (read-body req)))
+             (body (safe-json-parse raw nil)))
+        (if (not (present? body))
+            (progn
+              (js-call res :setHeader "X-FakeLLM-Simulated" "true")
+              (funcall err-fn (js-object :status 400 :message "Invalid JSON body"))
+              nil)
+          body))
+      (catch err
+        (let ((msg (as-string (or (get err :message) (str err)) "Request read error")))
+          (js-call res :setHeader "X-FakeLLM-Simulated" "true")
+          (if (js-call (str-lower msg) :includes "too large")
+              (funcall err-fn (js-object :status 413 :message "Request body too large"))
+            (funcall err-fn (js-object :status 400 :message msg)))
           nil))))
 
   (defasync handle-llm-dispatch (store req res parsed-req write-fn err-fn)
@@ -56,6 +84,8 @@
          (let ((handled (await (handle-admin store req res pathname query))))
            (unless handled
              (write-json res 404 (js-object :error "Unknown admin endpoint" :path pathname)))))
+        ((and (= method "get") (= pathname "/healthz"))
+         (write-json res 200 (status-snapshot store)))
         ((= pathname "/mcp")
          (await (handle-mcp-http store req res)))
         ((and (= method "get")
@@ -63,17 +93,68 @@
                   (= pathname "/openai/v1/models")
                   (= pathname "/deepseek/v1/models")
                   (= pathname "/anthropic/v1/models")))
+         (js-call res :setHeader "X-FakeLLM-Simulated" "true")
          (write-json res 200 (openai-models-response)))
+        ((and (= method "get") (present? (match-model-id-path pathname)))
+         (js-call res :setHeader "X-FakeLLM-Simulated" "true")
+         (let* ((mid (match-model-id-path pathname))
+                (found (find-model mid)))
+           (if (present? found)
+               (write-json res 200 found)
+             (write-openai-error res (js-object :status 404 :message (str "The model '" mid "' does not exist"))))))
         ((and (= method "get")
               (or (= pathname "/v1beta/models") (= pathname "/gemini/v1beta/models")))
+         (js-call res :setHeader "X-FakeLLM-Simulated" "true")
          (write-json res 200 (gemini-models-response)))
+        ((and (= method "post")
+              (or (= pathname "/v1/embeddings")
+                  (= pathname "/openai/v1/embeddings")
+                  (= pathname "/embeddings")))
+         (let ((body (await (read-json-body req res (lambda (f) (write-openai-error res f))))))
+           (when (present? body)
+             (let ((raw-input (get body :input)))
+               (if (not (or (= (value-type raw-input) "string") (Array/isArray raw-input)))
+                   (progn
+                     (js-call res :setHeader "X-FakeLLM-Simulated" "true")
+                     (write-openai-error res (js-object :status 400 :message "Missing or invalid 'input' field")))
+                 (let* ((inputs (if (Array/isArray raw-input) raw-input (js-array raw-input)))
+                        (model (as-string (get body :model) "text-embedding-3-small"))
+                        (dims (get body :dimensions))
+                        (msgs (js-array))
+                        (ii 0))
+                   (while (< ii (js-length inputs))
+                     (js-call msgs :push (js-object :role "user" :text (as-string (aref inputs ii) "") :images (js-array)))
+                     (setq ii (1+ ii)))
+                   (let ((creq (make-canonical-request
+                                 (js-object
+                                   :provider "openai"
+                                   :protocol "openai-embeddings"
+                                   :method "POST"
+                                   :path pathname
+                                   :model model
+                                   :stream false
+                                   :api_key_value (extract-api-key headers query)
+                                   :system ""
+                                   :messages msgs
+                                   :tools (js-array)
+                                   :raw_headers headers
+                                   :raw_body body))))
+                     (await (handle-llm-dispatch store req res creq
+                              (async (plan _cached)
+                                (let* ((fault (get plan :fault))
+                                       (delay-ms (or (and (present? fault) (get fault :delay_ms)) (get plan :ttft_delay_ms) 0)))
+                                  (when (> delay-ms 0)
+                                    (await (sleep-ms delay-ms)))
+                                  (if (and (present? fault) (>= (get fault :status) 400))
+                                      (write-openai-error res fault)
+                                    (write-json res 200 (openai-embeddings-response model inputs dims)))))
+                              (lambda (fault) (write-openai-error res fault)))))))))))
         ((and (= method "post")
               (or (= pathname "/v1/messages/count_tokens")
                   (= pathname "/anthropic/v1/messages/count_tokens")))
-         (let* ((raw (await (read-body req)))
-                (body (safe-json-parse raw nil)))
-           (if (not (present? body))
-               (write-anthropic-error res (js-object :status 400 :message "Invalid JSON body"))
+         (let ((body (await (read-json-body req res (lambda (f) (write-anthropic-error res f))))))
+           (when (present? body)
+             (js-call res :setHeader "X-FakeLLM-Simulated" "true")
              (let* ((creq (parse-messages-request body headers query pathname))
                     (toks (estimate-messages-tokens (get creq :system) (get creq :tools) (get creq :messages))))
                (write-json res 200 (js-object :input_tokens toks))))))
@@ -81,10 +162,8 @@
               (or (= pathname "/v1/messages")
                   (= pathname "/anthropic/v1/messages")
                   (= pathname "/messages")))
-         (let* ((raw (await (read-body req)))
-                (body (safe-json-parse raw nil)))
-           (if (not (present? body))
-               (write-anthropic-error res (js-object :status 400 :message "Invalid JSON body"))
+         (let ((body (await (read-json-body req res (lambda (f) (write-anthropic-error res f))))))
+           (when (present? body)
              (let ((creq (parse-messages-request body headers query pathname)))
                (await (handle-llm-dispatch store req res creq
                         (lambda (plan cached) (write-messages-response res creq plan cached))
@@ -93,10 +172,8 @@
               (or (= pathname "/v1/responses")
                   (= pathname "/openai/v1/responses")
                   (= pathname "/responses")))
-         (let* ((raw (await (read-body req)))
-                (body (safe-json-parse raw nil)))
-           (if (not (present? body))
-               (write-openai-error res (js-object :status 400 :message "Invalid JSON body"))
+         (let ((body (await (read-json-body req res (lambda (f) (write-openai-error res f))))))
+           (when (present? body)
              (let ((creq (parse-responses-request body headers query pathname)))
                (await (handle-llm-dispatch store req res creq
                         (lambda (plan cached) (write-responses-response res creq plan cached))
@@ -104,10 +181,8 @@
         ((and (= method "post")
               (or (= pathname "/deepseek/v1/chat/completions")
                   (= pathname "/deepseek/chat/completions")))
-         (let* ((raw (await (read-body req)))
-                (body (safe-json-parse raw nil)))
-           (if (not (present? body))
-               (write-deepseek-error res (js-object :status 400 :message "Invalid JSON body"))
+         (let ((body (await (read-json-body req res (lambda (f) (write-deepseek-error res f))))))
+           (when (present? body)
              (let ((creq (parse-deepseek-request body headers query pathname)))
                (await (handle-llm-dispatch store req res creq
                         (lambda (plan cached) (write-deepseek-response res creq plan cached))
@@ -116,10 +191,8 @@
               (or (= pathname "/v1/chat/completions")
                   (= pathname "/openai/v1/chat/completions")
                   (= pathname "/chat/completions")))
-         (let* ((raw (await (read-body req)))
-                (body (safe-json-parse raw nil)))
-           (if (not (present? body))
-               (write-openai-error res (js-object :status 400 :message "Invalid JSON body"))
+         (let ((body (await (read-json-body req res (lambda (f) (write-openai-error res f))))))
+           (when (present? body)
              (let* ((model-l (str-lower (as-string (get body :model) "")))
                     (is-ds (str-starts-with? model-l "deepseek-")))
                (if is-ds
@@ -134,15 +207,18 @@
         (t
          (let ((gem (if (= method "post") (match-gemini-path pathname) nil)))
            (if (present? gem)
-               (let* ((raw (await (read-body req)))
-                      (body (safe-json-parse raw nil)))
-                 (if (not (present? body))
-                     (write-gemini-error res (js-object :status 400 :message "Invalid JSON body"))
-                   (let* ((is-stream (= (get gem :action) "streamGenerateContent"))
-                          (creq (parse-gemini-request body headers query pathname (get gem :model) is-stream)))
-                     (await (handle-llm-dispatch store req res creq
-                              (lambda (plan cached) (write-gemini-response res creq plan cached query))
-                              (lambda (fault) (write-gemini-error res fault)))))))
+               (let ((body (await (read-json-body req res (lambda (f) (write-gemini-error res f))))))
+                 (when (present? body)
+                   (if (= (get gem :action) "countTokens")
+                       (let* ((creq (parse-gemini-request body headers query pathname (get gem :model) false))
+                              (toks (estimate-messages-tokens (get creq :system) (get creq :tools) (get creq :messages))))
+                         (js-call res :setHeader "X-FakeLLM-Simulated" "true")
+                         (write-json res 200 (js-object :totalTokens toks)))
+                     (let* ((is-stream (= (get gem :action) "streamGenerateContent"))
+                            (creq (parse-gemini-request body headers query pathname (get gem :model) is-stream)))
+                       (await (handle-llm-dispatch store req res creq
+                                (lambda (plan cached) (write-gemini-response res creq plan cached query))
+                                (lambda (fault) (write-gemini-error res fault))))))))
              (write-json res 404
                (js-object :error (js-object :message (str "Endpoint not found: " method " " pathname)
                                    :type "invalid_request_error"
@@ -178,8 +254,11 @@
                            (put store :base_url bound-url)
                            (funcall resolve bound-url)))))))
         :stop (lambda ()
+                (close-store store)
+                (when (= (value-type (get server :closeAllConnections)) "function")
+                  (js-call server :closeAllConnections))
                 (new globalThis.Promise
                   (lambda (resolve)
                     (js-call server :close (lambda () (funcall resolve nil)))))))))
 
-  (export create-fakellm-server route-request match-gemini-path))
+  (export create-fakellm-server route-request match-gemini-path match-model-id-path))

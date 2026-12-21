@@ -14,6 +14,7 @@
       "  fakellm serve [options]    Start multi-provider HTTP/SSE server + control UI (default)\n"
       "  fakellm mcp [options]      Start stdio MCP server (integrated HTTP or --server proxy)\n"
       "  fakellm connect [tool]     Print local client & MCP driver config snippet (model-agnostic)\n"
+      "  fakellm smoke              Run built-in end-to-end protocol smoke check on loopback\n"
       "  fakellm version            Print version\n"
       "  fakellm help               Show this help\n\n"
       "Options:\n"
@@ -31,6 +32,15 @@
       "  --print-url-file <path>    Write bound HTTP base URL to file once listening\n"
       "  --quiet                    Suppress startup log line\n"))
 
+  (defun cli-error (msg)
+    (let ((err (new globalThis.Error msg)))
+      (put err :exitCode 2)
+      err))
+
+  (defun is-loopback-host? (host)
+    (let ((h (str-lower (as-string host ""))))
+      (or (= h "127.0.0.1") (= h "localhost") (= h "::1"))))
+
   (defun format-connect-snippet (tool host port)
     (let* ((tname (str-lower (as-string tool "generic")))
            (base (str "http://" host ":" port))
@@ -40,21 +50,90 @@
                                       :fakellm (js-object
                                                  :command "fakellm"
                                                  :args (js-array "mcp" "--server" base))))
-                      nil 2)))
-      (str
-        "FakeLLM local connection guide for tool: " tname "\n"
-        "Policy: tool-facing simulation only — no vendor credentials or underlying model required.\n"
-        "Responses carry header: X-FakeLLM-Simulated: true\n\n"
-        "1) As Client under test (works even with no real model/quota configured):\n"
-        "   OPENAI_BASE_URL=" base "/v1\n"
-        "   ANTHROPIC_BASE_URL=" base "\n"
-        "   GEMINI_BASE_URL=" base "/v1beta\n"
-        "   DEEPSEEK_BASE_URL=" base "/deepseek/v1\n"
-        "   API key: any dummy value (or match --api-key)\n\n"
-        "2) As Driver peer via MCP (stdio proxy or Streamable HTTP):\n"
-        "   HTTP MCP endpoint: " base "/mcp\n"
-        "   Admin / Web UI:    " base "/__fake/ui\n"
-        mcp-cfg "\n")))
+                      nil 2))
+           (header (str
+                     "FakeLLM local connection guide for: " tname "\n"
+                     "Policy: tool-facing simulation only — no vendor credentials or underlying model required.\n"
+                     "Responses carry header: X-FakeLLM-Simulated: true\n\n")))
+      (cond
+        ((or (= tname "openai") (= tname "openai-sdk"))
+         (str header
+              "OpenAI SDK (JS/TS):\n"
+              "  import OpenAI from \"openai\";\n"
+              "  const client = new OpenAI({ baseURL: \"" base "/v1\", apiKey: \"fake-key\" });\n\n"
+              "OpenAI SDK (Python):\n"
+              "  from openai import OpenAI\n"
+              "  client = OpenAI(base_url=\"" base "/v1\", api_key=\"fake-key\")\n"))
+        ((or (= tname "anthropic") (= tname "anthropic-sdk"))
+         (str header
+              "Anthropic SDK (JS/TS):\n"
+              "  import Anthropic from \"@anthropic-ai/sdk\";\n"
+              "  const client = new Anthropic({ baseURL: \"" base "\", apiKey: \"fake-key\" });\n\n"
+              "Anthropic SDK (Python):\n"
+              "  from anthropic import Anthropic\n"
+              "  client = Anthropic(base_url=\"" base "\", api_key=\"fake-key\")\n"))
+        ((or (= tname "gemini") (= tname "gemini-sdk"))
+         (str header
+              "Google Gemini REST:\n"
+              "  POST " base "/v1beta/models/gemini-2.5-pro:generateContent\n"
+              "  POST " base "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse\n"
+              "  POST " base "/v1beta/models/gemini-2.5-pro:countTokens\n"))
+        ((= tname "curl")
+         (str header
+              "curl quick check:\n"
+              "  curl -sS " base "/v1/chat/completions \\\n"
+              "    -H 'Content-Type: application/json' \\\n"
+              "    -d '{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'\n"))
+        ((= tname "claude-code")
+         (str header
+              "1) Point Anthropic base URL at local FakeLLM:\n"
+              "   export ANTHROPIC_BASE_URL=" base "\n"
+              "   export ANTHROPIC_API_KEY=fake-key\n\n"
+              "2) Attach FakeLLM MCP server (HTTP " base "/mcp or stdio proxy):\n"
+              mcp-cfg "\n"))
+        ((= tname "codex")
+         (str header
+              "1) Point OpenAI base URL at local FakeLLM:\n"
+              "   export OPENAI_BASE_URL=" base "/v1\n"
+              "   export OPENAI_API_KEY=fake-key\n\n"
+              "2) Attach FakeLLM MCP server (HTTP " base "/mcp or stdio proxy):\n"
+              mcp-cfg "\n"))
+        ((= tname "cursor")
+         (str header
+              "1) Configure OpenAI-compatible override URL in Cursor settings:\n"
+              "   Base URL: " base "/v1\n"
+              "   API Key:  fake-key (or match --api-key)\n\n"
+              "2) Add MCP server entry:\n"
+              mcp-cfg "\n"))
+        (t
+         (str header
+              "1) As Client under test (works even with no real model/quota configured):\n"
+              "   OPENAI_BASE_URL=" base "/v1\n"
+              "   ANTHROPIC_BASE_URL=" base "\n"
+              "   GEMINI_BASE_URL=" base "/v1beta\n"
+              "   DEEPSEEK_BASE_URL=" base "/deepseek/v1\n"
+              "   API key: any dummy value (or match --api-key)\n\n"
+              "2) As Driver peer via MCP (stdio proxy or Streamable HTTP):\n"
+              "   HTTP MCP endpoint: " base "/mcp\n"
+              "   Admin / Web UI:    " base "/__fake/ui\n"
+              mcp-cfg "\n")))))
+
+  (defun require-flag-val (flag val)
+    (unless (present? val)
+      (throw (cli-error (str "Missing value for " flag))))
+    val)
+
+  (defun parse-port-val (val)
+    (let ((n (globalThis.Number (require-flag-val "--port" val))))
+      (unless (and (Number/isFinite n) (globalThis.Number.isInteger n) (>= n 0) (<= n 65535))
+        (throw (cli-error (str "Invalid --port value (expected integer 0..65535): " val))))
+      n))
+
+  (defun parse-num-val (flag val)
+    (let ((n (globalThis.Number (require-flag-val flag val))))
+      (unless (and (Number/isFinite n) (>= n 0))
+        (throw (cli-error (str "Invalid " flag " value (expected non-negative number): " val))))
+      n))
 
   (defun parse-args (argv)
     (let* ((opts (js-object
@@ -78,7 +157,7 @@
       (when (> len 0)
         (let ((first (aref argv 0)))
           (cond
-            ((or (= first "serve") (= first "mcp") (= first "connect") (= first "help") (= first "version"))
+            ((or (= first "serve") (= first "mcp") (= first "connect") (= first "smoke") (= first "help") (= first "version"))
              (put opts :command first)
              (setq i 1)
              (when (and (= first "connect") (< i len) (not (str-starts-with? (aref argv i) "-")))
@@ -97,22 +176,111 @@
             ((or (= arg "--help") (= arg "-h")) (put opts :command "help"))
             ((or (= arg "--version") (= arg "-v")) (put opts :command "version"))
             ((= arg "--quiet") (put opts :quiet t))
-            ((and (= arg "--host") (present? next)) (put opts :host next) (setq i (1+ i)))
-            ((and (= arg "--port") (present? next)) (put opts :port (globalThis.Number next)) (setq i (1+ i)))
-            ((and (= arg "--mode") (present? next)) (put opts :mode (str-lower next)) (setq i (1+ i)))
-            ((and (= arg "--scenario") (present? next)) (put opts :scenario next) (setq i (1+ i)))
-            ((and (= arg "--api-key") (present? next)) (put opts :expected_api_key next) (setq i (1+ i)))
-            ((and (= arg "--driver-cmd") (present? next)) (put opts :driver_cmd next) (setq i (1+ i)))
-            ((and (= arg "--driver-url") (present? next)) (put opts :driver_url next) (setq i (1+ i)))
-            ((and (= arg "--server") (present? next)) (put opts :server_url next) (setq i (1+ i)))
-            ((and (= arg "--latency-ms") (present? next)) (put opts :default_latency_ms (globalThis.Number next)) (setq i (1+ i)))
-            ((and (= arg "--chunk-delay-ms") (present? next)) (put opts :default_chunk_delay_ms (globalThis.Number next)) (setq i (1+ i)))
-            ((and (= arg "--hold-timeout-ms") (present? next)) (put opts :hold_timeout_ms (globalThis.Number next)) (setq i (1+ i)))
-            ((and (= arg "--print-url-file") (present? next)) (put opts :print_url_file next) (setq i (1+ i)))))
+            ((= arg "--host") (put opts :host (require-flag-val "--host" next)) (setq i (1+ i)))
+            ((= arg "--port") (put opts :port (parse-port-val next)) (setq i (1+ i)))
+            ((= arg "--mode")
+             (let ((m (str-lower (require-flag-val "--mode" next))))
+               (unless (or (= m "virtual") (= m "mcp") (= m "external"))
+                 (throw (cli-error (str "Invalid --mode value (expected virtual|mcp|external): " next))))
+               (put opts :mode m)
+               (setq i (1+ i))))
+            ((= arg "--scenario") (put opts :scenario (require-flag-val "--scenario" next)) (setq i (1+ i)))
+            ((= arg "--api-key") (put opts :expected_api_key (require-flag-val "--api-key" next)) (setq i (1+ i)))
+            ((= arg "--driver-cmd") (put opts :driver_cmd (require-flag-val "--driver-cmd" next)) (setq i (1+ i)))
+            ((= arg "--driver-url") (put opts :driver_url (require-flag-val "--driver-url" next)) (setq i (1+ i)))
+            ((= arg "--server") (put opts :server_url (require-flag-val "--server" next)) (setq i (1+ i)))
+            ((= arg "--latency-ms") (put opts :default_latency_ms (parse-num-val "--latency-ms" next)) (setq i (1+ i)))
+            ((= arg "--chunk-delay-ms") (put opts :default_chunk_delay_ms (parse-num-val "--chunk-delay-ms" next)) (setq i (1+ i)))
+            ((= arg "--hold-timeout-ms") (put opts :hold_timeout_ms (parse-num-val "--hold-timeout-ms" next)) (setq i (1+ i)))
+            ((= arg "--print-url-file") (put opts :print_url_file (require-flag-val "--print-url-file" next)) (setq i (1+ i)))
+            (t (throw (cli-error (str "Unknown argument: " arg))))))
         (setq i (1+ i)))
       (when (nil? (get opts :mode))
         (put opts :mode (if (= (get opts :command) "mcp") "mcp" "virtual")))
       opts))
+
+  (defasync run-smoke ()
+    (let* ((app (create-fakellm-server (js-object :host "127.0.0.1" :port 0 :mode "virtual")))
+           (base (await (funcall (get app :start))))
+           (checks (js-array))
+           (assert-ok (lambda (label cond-val)
+                        (unless (present? cond-val)
+                          (throw (new globalThis.Error (str "Smoke check failed: " label))))
+                        (when (= cond-val false)
+                          (throw (new globalThis.Error (str "Smoke check failed: " label))))
+                        (js-call checks :push label)))
+           (post-j (lambda (path body &rest __opt)
+                     (let* ((extra (if (undefined? (aref __opt 0)) (js-object) (aref __opt 0)))
+                            (hdrs (Object/assign (js-object "Content-Type" "application/json") extra)))
+                       (globalThis.fetch (str base path)
+                         (js-object :method "POST" :headers hdrs :body (JSON/stringify body)))))))
+      (try
+        (let* ((h (await (globalThis.fetch (str base "/healthz"))))
+               (hj (await (js-call h :json))))
+          (funcall assert-ok "GET /healthz" (and (= (get h :status) 200) (get hj :ok))))
+        (let* ((m (await (globalThis.fetch (str base "/v1/models/gpt-4.1"))))
+               (mj (await (js-call m :json))))
+          (funcall assert-ok "GET /v1/models/gpt-4.1" (and (= (get m :status) 200) (= (get mj :id) "gpt-4.1"))))
+        (let* ((oc (await (funcall post-j "/v1/chat/completions"
+                            (js-object :model "gpt-4.1" :stream false
+                              :response_format (js-object :type "json_object")
+                              :messages (js-array (js-object :role "user" :content "smoke"))))))
+               (ocj (await (js-call oc :json)))
+               (oc-parsed (safe-json-parse (get (get (aref (get ocj :choices) 0) :message) :content) nil)))
+          (funcall assert-ok "OpenAI Chat JSON mode" (and (= (get oc :status) 200) (present? oc-parsed) (= (get oc-parsed :simulated) t))))
+        (let* ((ocs (await (funcall post-j "/v1/chat/completions"
+                             (js-object :model "gpt-4.1" :stream t
+                               :messages (js-array (js-object :role "user" :content "stream"))))))
+               (ocst (await (js-call ocs :text))))
+          (funcall assert-ok "OpenAI Chat SSE" (and (= (get ocs :status) 200) (js-call ocst :includes "[DONE]"))))
+        (let* ((rs (await (funcall post-j "/v1/responses"
+                            (js-object :model "gpt-5" :stream t :input "hi"))))
+               (rst (await (js-call rs :text))))
+          (funcall assert-ok "OpenAI Responses SSE" (and (= (get rs :status) 200) (js-call rst :includes "response.output_item.done") (js-call rst :includes "response.completed"))))
+        (let* ((am (await (funcall post-j "/v1/messages"
+                            (js-object :model "claude-sonnet-4-20250514" :max_tokens 64 :stream t
+                              :messages (js-array (js-object :role "user" :content "hi"))))))
+               (amt (await (js-call am :text)))
+               (act (await (funcall post-j "/v1/messages/count_tokens"
+                             (js-object :model "claude-sonnet-4-20250514"
+                               :messages (js-array (js-object :role "user" :content "hello")))))))
+          (funcall assert-ok "Anthropic Messages SSE + count_tokens"
+            (and (= (get am :status) 200) (js-call amt :includes "message_stop") (= (get act :status) 200))))
+        (let* ((gg (await (funcall post-j "/v1beta/models/gemini-2.5-pro:generateContent"
+                            (js-object :contents (js-array (js-object :role "user" :parts (js-array (js-object :text "hi"))))))))
+               (gs (await (funcall post-j "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+                            (js-object :contents (js-array (js-object :role "user" :parts (js-array (js-object :text "hi"))))))))
+               (gst (await (js-call gs :text)))
+               (gct (await (funcall post-j "/v1beta/models/gemini-2.5-pro:countTokens"
+                             (js-object :contents (js-array (js-object :role "user" :parts (js-array (js-object :text "hello")))))))))
+          (funcall assert-ok "Gemini generate + SSE + countTokens"
+            (and (= (get gg :status) 200) (= (get gs :status) 200) (js-call gst :includes "STOP") (= (get gct :status) 200))))
+        (let* ((ds (await (funcall post-j "/deepseek/v1/chat/completions"
+                            (js-object :model "deepseek-reasoner" :stream false
+                              :messages (js-array (js-object :role "user" :content "hi"))))))
+               (dsj (await (js-call ds :json))))
+          (funcall assert-ok "DeepSeek reasoning + cache usage"
+            (and (= (get ds :status) 200) (present? (get (get (aref (get dsj :choices) 0) :message) :reasoning_content)))))
+        (let* ((em (await (funcall post-j "/v1/embeddings"
+                            (js-object :model "text-embedding-3-small" :input "hello" :dimensions 32))))
+               (emj (await (js-call em :json))))
+          (funcall assert-ok "POST /v1/embeddings"
+            (and (= (get em :status) 200) (= (js-length (get (aref (get emj :data) 0) :embedding)) 32))))
+        (let ((f429 (await (funcall post-j "/v1/chat/completions"
+                             (js-object :model "gpt-4.1" :messages (js-array (js-object :role "user" :content "f")))
+                             (js-object "x-fakellm-fault" "429")))))
+          (funcall assert-ok "Fault injection 429" (= (get f429 :status) 429)))
+        (let* ((exp-r (await (globalThis.fetch (str base "/__fake/export?format=queue"))))
+               (exp-j (await (js-call exp-r :json))))
+          (funcall assert-ok "GET /__fake/export" (and (= (get exp-r :status) 200) (Array/isArray (get exp-j :queue)) (> (js-length (get exp-j :queue)) 0))))
+        (let* ((mcp (await (funcall post-j "/mcp" (js-object :jsonrpc "2.0" :id 1 :method "tools/list"))))
+               (mcpj (await (js-call mcp :json))))
+          (funcall assert-ok "MCP /mcp tools/list" (and (= (get mcp :status) 200) (= (js-length (get (get mcpj :result) :tools)) 15))))
+        (js-call (get globalThis.process :stdout) :write
+          (str "FakeLLM smoke passed: " (js-length checks) "/" (js-length checks) " checks OK\n"))
+        checks
+        (finally
+          (await (funcall (get app :stop)))))))
 
   (defasync run-main (argv)
     (let* ((opts (parse-args argv))
@@ -122,6 +290,8 @@
          (js-call (get globalThis.process :stdout) :write (str VERSION "\n")))
         ((= cmd "help")
          (js-call (get globalThis.process :stdout) :write HELP_TEXT))
+        ((= cmd "smoke")
+         (await (run-smoke)))
         ((= cmd "connect")
          (js-call (get globalThis.process :stdout) :write
            (format-connect-snippet (get opts :tool) (get opts :host) (get opts :port))))
@@ -129,8 +299,12 @@
          (unless (get opts :quiet)
            (js-call (get globalThis.process :stderr) :write
              (str "FakeLLM MCP stdio proxy -> " (get opts :server_url) "\n")))
-         (start-mcp-stdio nil (get opts :server_url)))
+         (start-mcp-stdio nil (get opts :server_url)
+           (lambda () (js-call globalThis.process :exit 0))))
         (t
+         (unless (is-loopback-host? (get opts :host))
+           (js-call (get globalThis.process :stderr) :write
+             (str "FakeLLM warning: binding non-loopback host " (get opts :host) " — intended for local/trusted testing only.\n")))
          (let* ((app (create-fakellm-server opts))
                 (store (get app :store))
                 (scenario-path (get opts :scenario)))
@@ -149,11 +323,11 @@
                (unless (get opts :quiet)
                  (js-call stream :write
                    (str "FakeLLM " VERSION " listening on " url " (mode=" (get store :mode) ")\n"))))
-             (when (= cmd "mcp")
-               (start-mcp-stdio store))
              (let ((shutdown (lambda ()
                                (js-call (funcall (get app :stop)) :then
                                  (lambda () (js-call globalThis.process :exit 0))))))
+               (when (= cmd "mcp")
+                 (start-mcp-stdio store nil shutdown))
                (js-call globalThis.process :on "SIGINT" shutdown)
                (js-call globalThis.process :on "SIGTERM" shutdown))))))))
 
@@ -164,8 +338,11 @@
                      (js-call entry :includes "fakellm"))))
       (js-call (run-main argv) :catch
         (lambda (err)
-          (js-call (get globalThis.process :stderr) :write
-            (str "FakeLLM fatal: " (or (get err :stack) (get err :message) (str err)) "\n"))
-          (js-call globalThis.process :exit 1)))))
+          (let ((code (if (= (value-type (get err :exitCode)) "number") (get err :exitCode) 1)))
+            (js-call (get globalThis.process :stderr) :write
+              (if (= code 2)
+                  (str "FakeLLM error: " (or (get err :message) (str err)) "\nRun `fakellm help` for usage.\n")
+                (str "FakeLLM fatal: " (or (get err :stack) (get err :message) (str err)) "\n")))
+            (js-call globalThis.process :exit code))))))
 
-  (export VERSION format-connect-snippet parse-args run-main))
+  (export VERSION format-connect-snippet parse-args run-smoke run-main))

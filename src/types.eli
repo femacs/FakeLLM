@@ -47,6 +47,75 @@
         (setq i (1+ i)))
       (js-object :models models)))
 
+  (defun find-model (id)
+    (let ((target (as-string id ""))
+          (i 0)
+          (found nil))
+      (while (and (nil? found) (< i (js-length MODEL_CATALOG)))
+        (let ((m (aref MODEL_CATALOG i)))
+          (when (= (get m :id) target)
+            (setq found (js-object
+                          :id (get m :id)
+                          :object "model"
+                          :created 1735689600
+                          :owned_by (get m :owned_by)))))
+        (setq i (1+ i)))
+      found))
+
+  (defun deterministic-embedding (text &rest __opt)
+    (let* ((raw-dim (if (undefined? (aref __opt 0)) 1536 (aref __opt 0)))
+           (parsed-dim (if (= (value-type raw-dim) "number") (Math/floor raw-dim) 1536))
+           (dim (if (Number/isFinite parsed-dim) (Math/max 1 (Math/min 4096 parsed-dim)) 1536))
+           (seed-text (as-string text ""))
+           (vals (js-array))
+           (sum-sq 0)
+           (block-idx 0)
+           (hex "")
+           (hex-pos 0)
+           (i 0))
+      (while (< i dim)
+        (when (>= hex-pos (js-length hex))
+          (setq hex (sha256-hex (str seed-text ":" block-idx)))
+          (setq block-idx (1+ block-idx))
+          (setq hex-pos 0))
+        (let* ((chunk (js-call hex :slice hex-pos (+ hex-pos 4)))
+               (n (globalThis.parseInt chunk 16))
+               (v (- (/ n 32767.5) 1)))
+          (setq hex-pos (+ hex-pos 4))
+          (js-call vals :push v)
+          (setq sum-sq (+ sum-sq (* v v))))
+        (setq i (1+ i)))
+      (let ((norm (Math/sqrt sum-sq))
+            (out (js-array))
+            (j 0))
+        (while (< j dim)
+          (let ((scaled (if (> norm 0) (/ (aref vals j) norm) 0)))
+            (js-call out :push (/ (Math/round (* scaled 1000000)) 1000000)))
+          (setq j (1+ j)))
+        out)))
+
+  (defun openai-embeddings-response (model inputs &rest __opt)
+    (let* ((dims (if (undefined? (aref __opt 0)) 1536 (aref __opt 0)))
+           (arr (if (Array/isArray inputs) inputs (js-array (as-string inputs ""))))
+           (data (js-array))
+           (total-tok 0)
+           (i 0))
+      (while (< i (js-length arr))
+        (let* ((item (as-string (aref arr i) ""))
+               (emb (deterministic-embedding item dims)))
+          (setq total-tok (+ total-tok (Math/max 1 (estimate-tokens item))))
+          (js-call data :push
+            (js-object
+              :object "embedding"
+              :index i
+              :embedding emb)))
+        (setq i (1+ i)))
+      (js-object
+        :object "list"
+        :data data
+        :model (as-string model "text-embedding-3-small")
+        :usage (js-object :prompt_tokens total-tok :total_tokens total-tok))))
+
   (defun compute-request-prefix-hash (system-text tools messages)
     (let* ((stable-msgs (if (and (Array/isArray messages) (> (js-length messages) 1))
                             (js-call messages :slice 0 (- (js-length messages) 1))
@@ -135,6 +204,7 @@
           :thinking_budget (if (= (value-type (get spec :thinking_budget)) "number") (get spec :thinking_budget) nil)
           :max_tokens (if (= (value-type (get spec :max_tokens)) "number") (get spec :max_tokens) nil)
           :temperature (if (= (value-type (get spec :temperature)) "number") (get spec :temperature) nil)
+          :response_format (if (present? (get spec :response_format)) (str-lower (as-string (get spec :response_format) "")) nil)
           :cache_breakpoints_count (if (= (value-type (get spec :cache_breakpoints_count)) "number") (get spec :cache_breakpoints_count) 0)
           :prefix_hash prefix-hash
           :estimated_input_tokens est-total
@@ -286,9 +356,11 @@
       :has_image (get req :has_image)
       :reasoning_effort (get req :reasoning_effort)
       :thinking_budget (get req :thinking_budget)
+      :response_format (get req :response_format)
       :cache_breakpoints_count (get req :cache_breakpoints_count)
       :prefix_hash (get req :prefix_hash)))
 
-  (export MODEL_CATALOG list-models openai-models-response gemini-models-response
+  (export MODEL_CATALOG list-models find-model openai-models-response gemini-models-response
+          deterministic-embedding openai-embeddings-response
           estimate-messages-tokens make-canonical-request normalize-tool-calls
           normalize-fault normalize-plan resolve-usage summarize-request))

@@ -19,6 +19,7 @@
   <p>
     <a href="#quick-start">Quick Start</a> ·
     <a href="#features">Features</a> ·
+    <a href="#record--replay">Record &amp; Replay</a> ·
     <a href="#design-boundary">Design Boundary</a> ·
     <a href="#mcp--tool-driving">MCP &amp; Tool Driving</a> ·
     <a href="#development">Development</a>
@@ -27,7 +28,7 @@
 
 ---
 
-**FakeLLM** is a local, multi-provider LLM HTTP/SSE API simulator written in **Eliscript**. It speaks the native streaming, non-streaming, tool-calling, reasoning, multimodal, and error wire protocols of **OpenAI (Chat &amp; Responses)**, **Anthropic Messages**, **Google Gemini**, and **DeepSeek** — so you can thoroughly test agent loops, UIs, retries, and error handling offline with zero external API quota.
+**FakeLLM** is a local, multi-provider LLM HTTP/SSE API simulator written in **Eliscript**. It speaks the native streaming, non-streaming, tool-calling, reasoning, multimodal, structured-JSON, embeddings, and error wire protocols of **OpenAI (Chat &amp; Responses)**, **Anthropic Messages**, **Google Gemini**, and **DeepSeek** — so you can thoroughly test agent loops, SDK integrations, UIs, retries, and error handling offline with zero external API quota.
 
 ## Quick Start
 
@@ -37,7 +38,21 @@ make build
 ./bin/fakellm serve --port 8787
 ```
 
-Open `http://127.0.0.1:8787/__fake/ui` for the live traffic, pending request, driver peer, and fault-injection console.
+Open `http://127.0.0.1:8787/__fake/ui` for the live Control Console (traffic table, clickable request inspector, quick enqueue, draft-preserving pending replies, and one-click scenario export).
+
+Verify all protocols end-to-end on loopback anytime:
+
+```sh
+./bin/fakellm smoke
+```
+
+### Quick `curl` Check
+
+```sh
+curl -sS http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4.1","messages":[{"role":"user","content":"Hello"}]}'
+```
 
 ### Run with a Scenario
 
@@ -45,12 +60,15 @@ Open `http://127.0.0.1:8787/__fake/ui` for the live traffic, pending request, dr
 ./bin/fakellm serve --port 8787 --scenario scenarios/coding-loop.json
 ```
 
-### Generate Local Tool Connection Snippets
+### Generate Local Tool &amp; SDK Snippets
 
 ```sh
+./bin/fakellm connect openai-sdk
+./bin/fakellm connect anthropic-sdk
+./bin/fakellm connect claude-code
+./bin/fakellm connect codex
 ./bin/fakellm connect opencode
 ./bin/fakellm connect pi
-./bin/fakellm connect che
 ```
 
 ---
@@ -58,21 +76,40 @@ Open `http://127.0.0.1:8787/__fake/ui` for the live traffic, pending request, dr
 ## Features
 
 - **5 Major Wire Protocols (Streaming SSE &amp; Non-Streaming JSON)**
-  - **OpenAI Chat Completions**: `POST /v1/chat/completions`, `GET /v1/models` (chunked `tool_calls`, `reasoning_content`, multimodal `image_url`, `prompt_tokens_details.cached_tokens`)
-  - **OpenAI Responses API**: `POST /v1/responses` (`response.output_text.delta`, `response.reasoning_summary_text.delta`, `function_call`/`function_call_output`, `input_image`, `reasoning.effort`)
-  - **Anthropic Messages API**: `POST /v1/messages`, `POST /v1/messages/count_tokens` (`thinking_delta`, `signature_delta`, `tool_use`/`input_json_delta`, `cache_control` breakpoint detection, `cache_read_input_tokens`, `image/base64`)
-  - **Google Gemini API**: `POST /v1beta/models/{model}:generateContent` &amp; `:streamGenerateContent` (both `?alt=sse` and JSON array streaming, `thought`, `functionCall`/`functionResponse`, `inlineData`, `usageMetadata`)
+  - **OpenAI Chat Completions**: `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/embeddings` (chunked `tool_calls`, `reasoning_content`, multimodal `image_url`, `response_format` JSON mode, `prompt_tokens_details.cached_tokens`, deterministic unit-norm embeddings)
+  - **OpenAI Responses API**: `POST /v1/responses` (full lifecycle: `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`/`done`, `response.reasoning_summary_text.delta`, `function_call`/`function_call_output`, `response.output_item.done`, `response.completed`, `input_image`, `reasoning.effort`, `text.format`)
+  - **Anthropic Messages API**: `POST /v1/messages`, `POST /v1/messages/count_tokens` (`thinking_delta`, `signature_delta`, `tool_use`/`input_json_delta`, mixed `tool_result` + `text` user turns, `cache_control` breakpoint detection, `cache_read_input_tokens`, `image/base64`)
+  - **Google Gemini API**: `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` (both `?alt=sse` and JSON array streaming), and `:countTokens` (`camelCase` and `snake_case` request fields, `thought`, `functionCall`/`functionResponse`, `inlineData`, `responseMimeType`, `usageMetadata`)
   - **DeepSeek API**: `POST /deepseek/v1/chat/completions` (and automatic for `deepseek-*` models; native `reasoning_content`, `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`, `402` balance error envelope)
 - **Authentic Fault &amp; Error Injection**
-  - Native provider error envelopes for `400`, `401`, `402`, `403`, `404`, `413`, `422`, `429` (with `Retry-After`), `500`, `502`, `503`, `529`
+  - Native provider error envelopes for `400`, `401`, `402`, `403`, `404`, `413` (including oversized bodies), `422`, `429` (with `Retry-After`), `500`, `502`, `503`, `529`
   - Stateful `fail_times` (fail N times, then succeed with scripted response or fall through)
-  - Streaming faults: `mid-stream-drop`, `sse-error`, `malformed-json`, `ttft_delay_ms`, `chunk_delay_ms`, invalid tool JSON
+  - Streaming faults across text, reasoning, and tool-call chunks: `mid-stream-drop`, `sse-error`, `malformed-json`, `ttft_delay_ms`, `chunk_delay_ms`, invalid tool JSON
   - Header triggers: `x-fakellm-fault` and `x-fakellm-delay-ms`
 - **Tool-Driven &amp; Model-Agnostic Modes**
-  - **Virtual / Scenario**: FIFO queue, regex/step/tool-result rules, deterministic SHA-256 prefix-cache hits, smart Markdown &amp; tool-result echoes
-  - **MCP Server (stdio + Streamable HTTP `/mcp`)**: 14 tools; hold incoming requests in `mcp` mode, wait via `fakellm_wait_pending`, respond live with `fakellm_respond`, register model-agnostic driver peers via `fakellm_register_driver`
+  - **Virtual / Scenario**: FIFO queue, regex/step/tool-result rules, deterministic SHA-256 prefix-cache hits, valid JSON replies for `response_format` (`json_object` / `json_schema` / `application/json`), smart Markdown &amp; tool-result echoes
+  - **MCP Server (stdio + Streamable HTTP `/mcp`)**: 15 tools with protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`); hold incoming requests in `mcp` mode, wait via `fakellm_wait_pending`, respond live with `fakellm_respond`, export captured traffic via `fakellm_export_scenario`, and register model-agnostic driver peers via `fakellm_register_driver`
   - **Open External Driver Contract**: user-supplied `--driver-cmd` (JSON stdin→stdout) or `--driver-url` (JSON HTTP POST webhook) — zero hardcoded vendor CLI wrappers
-- **Control API &amp; Built-in Dashboard**: `/__fake/health`, `/__fake/requests`, `/__fake/pending`, `/__fake/drivers`, `/__fake/queue`, `/__fake/rules`, `/__fake/fault`, `/__fake/mode`, `/__fake/scenario`, `/__fake/reset`, and live Web UI at `/__fake/ui` (or `/`)
+- **Control API &amp; Built-in Console**: `GET /healthz`, `/__fake/health`, `/__fake/requests`, `/__fake/requests/:id`, `/__fake/pending`, `/__fake/drivers`, `/__fake/queue`, `/__fake/rules`, `/__fake/fault`, `/__fake/mode`, `/__fake/scenario`, `/__fake/export?format=queue|rules&download=1`, `/__fake/reset`, and the live Web UI at `/__fake/ui` (or `/`) featuring draft-preserving polling, pause/resume refresh, quick enqueue, quick fault replies, and clickable JSON request inspection
+
+---
+
+## Record &amp; Replay
+
+Capture any session (from `virtual`, `mcp`, or `external` mode) and export it directly as a deterministic replayable scenario:
+
+```sh
+# Download as FIFO queue scenario
+curl -sS "http://127.0.0.1:8787/__fake/export?format=queue" -o captured.json
+
+# Or as step/provider/model rules
+curl -sS "http://127.0.0.1:8787/__fake/export?format=rules" -o captured-rules.json
+
+# Replay offline anytime
+./bin/fakellm serve --port 8787 --scenario captured.json
+```
+
+The same export is available via the `fakellm_export_scenario` MCP tool and one-click buttons inside `/__fake/ui`.
 
 ---
 
@@ -116,6 +153,7 @@ FakeLLM is a **local, tool-facing simulator and test harness**, NOT a subscripti
 make check   # Eliscript static check
 make build   # Compile src/*.eli -> dist/
 make test    # Run integration & unit tests (node:test via eliscript-test)
+make smoke   # Run loopback end-to-end smoke suite
 make clean   # Remove build artifacts
 ```
 

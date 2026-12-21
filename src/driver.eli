@@ -145,7 +145,16 @@
            (provider (get req :provider))
            (model (get req :model))
            (step (or (get req :step) 1))
+           (rf (str-lower (as-string (get req :response_format) "")))
            (text (cond
+                   ((or (= rf "json_object") (= rf "json_schema") (= rf "application/json"))
+                    (JSON/stringify
+                      (js-object
+                        :simulated t
+                        :provider provider
+                        :model model
+                        :step step
+                        :echo prompt)))
                    ((truthy? (get req :last_is_tool_result))
                     (let* ((msgs (get req :messages))
                            (last (aref msgs (- (js-length msgs) 1)))

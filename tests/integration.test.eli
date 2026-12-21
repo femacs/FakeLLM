@@ -298,7 +298,7 @@
            (list-resp (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 2 :method "tools/list"))))
            (list-json (await (js-call list-resp :json))))
       (js-call assert :equal (get (get (get init-json :result) :serverInfo) :name) "fakellm")
-      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 14))
+      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 15))
     ;; Register model-less tool driver peers (e.g., opencode & pi with no model configured)
     (await (post-json "/mcp"
              (js-object :jsonrpc "2.0" :id 20 :method "tools/call"
@@ -426,4 +426,144 @@
             (js-call assert :equal (get (aref (get json :content) 0) :text) "webhook:Hello hook")))
         (finally
           (js-call wh :close))))))
+
+  (test "healthz, model lookup, response_format JSON, embeddings, and 413 oversize" (async ()
+    (let* ((hz (await (get-url "/healthz")))
+           (hzj (await (js-call hz :json)))
+           (m-ok (await (get-url "/v1/models/gpt-4.1")))
+           (m-okj (await (js-call m-ok :json)))
+           (m-404 (await (get-url "/v1/models/no-such-model"))))
+      (js-call assert :equal (get hz :status) 200)
+      (js-call assert :equal (get hzj :ok) t)
+      (js-call assert :equal (get m-ok :status) 200)
+      (js-call assert :equal (get m-okj :id) "gpt-4.1")
+      (js-call assert :equal (js-call (get m-ok :headers) :get "x-fakellm-simulated") "true")
+      (js-call assert :equal (get m-404 :status) 404))
+    ;; response_format: json_object returns valid parseable JSON
+    (let* ((jr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :response_format (js-object :type "json_object")
+                          :messages (js-array (js-object :role "user" :content "return json"))))))
+           (jj (await (js-call jr :json)))
+           (parsed (JSON/parse (get (get (aref (get jj :choices) 0) :message) :content))))
+      (js-call assert :equal (get jr :status) 200)
+      (js-call assert :equal (get parsed :simulated) t)
+      (js-call assert :equal (get parsed :echo) "return json"))
+    ;; embeddings: deterministic unit-norm vectors + 400 on missing input + 401 auth
+    (let* ((e1 (await (post-json "/v1/embeddings"
+                        (js-object :model "text-embedding-3-small" :input "hello world" :dimensions 16))))
+           (e1j (await (js-call e1 :json)))
+           (e2 (await (post-json "/v1/embeddings"
+                        (js-object :model "text-embedding-3-small" :input "hello world" :dimensions 16))))
+           (e2j (await (js-call e2 :json)))
+           (ebad (await (post-json "/v1/embeddings" (js-object :model "text-embedding-3-small")))))
+      (js-call assert :equal (get e1 :status) 200)
+      (js-call assert :equal (js-call (get e1 :headers) :get "x-fakellm-simulated") "true")
+      (js-call assert :equal (js-length (get (aref (get e1j :data) 0) :embedding)) 16)
+      (js-call assert :deepEqual (get (aref (get e1j :data) 0) :embedding) (get (aref (get e2j :data) 0) :embedding))
+      (js-call assert :equal (get ebad :status) 400))
+    ;; Oversize body returns HTTP 413
+    (let* ((big (js-call "a" :repeat 17000000))
+           (big-body (str "{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"" big "\"}]}"))
+           (r413 (await (globalThis.fetch (str base-url "/v1/chat/completions")
+                          (js-object :method "POST"
+                            :headers (js-object "Content-Type" "application/json")
+                            :body big-body)))))
+      (js-call assert :equal (get r413 :status) 413))))
+
+  (test "Responses lifecycle, Anthropic mixed tool_result+text, Gemini snake_case+countTokens, and stream drops" (async ()
+    ;; OpenAI Responses full lifecycle events with monotonic output_index
+    (await (admin-post "/__fake/queue"
+             (js-object :thinking "plan" :text "answer"
+               :tool_calls (js-array (js-object :id "fc_9" :name "read" :arguments (js-object :path "x"))))))
+    (let* ((rs (await (post-json "/v1/responses" (js-object :model "gpt-5" :stream t :input "go"))))
+           (rst (await (js-call rs :text))))
+      (js-call assert :ok (js-call rst :includes "response.in_progress"))
+      (js-call assert :ok (js-call rst :includes "response.content_part.added"))
+      (js-call assert :ok (js-call rst :includes "response.output_text.done"))
+      (js-call assert :ok (js-call rst :includes "response.output_item.done"))
+      (js-call assert :ok (js-call rst :includes "\"output_index\":2")))
+    ;; Anthropic mixed tool_result + text preserves user text
+    (await (post-json "/v1/messages"
+             (js-object :model "claude-sonnet-4-20250514" :max_tokens 64 :stream false
+               :messages (js-array (js-object :role "user"
+                                     :content (js-array
+                                                (js-object :type "tool_result" :tool_use_id "t1" :content "res")
+                                                (js-object :type "text" :text "follow up text")))))))
+    (let* ((ar (await (get-url "/__fake/requests?limit=1")))
+           (aj (await (js-call ar :json))))
+      (js-call assert :equal (get (get (aref aj 0) :summary) :last_user_text) "follow up text"))
+    ;; Anthropic mid-stream-drop inside tool_use
+    (await (admin-post "/__fake/queue"
+             (js-object :tool_calls (js-array (js-object :id "t_drop" :name "write" :arguments (js-object :path "big.txt" :content (js-call "z" :repeat 200))))
+               :fault (js-object :status 200 :stream_fault "mid-stream-drop" :drop_after_chunks 2))))
+    (let ((adrop false))
+      (try
+        (let* ((dr (await (post-json "/v1/messages" (js-object :model "claude-sonnet-4-20250514" :max_tokens 64 :stream t
+                                                     :messages (js-array (js-object :role "user" :content "drop"))))))
+               (dt (await (js-call dr :text))))
+          (when (not (js-call dt :includes "message_stop")) (setq adrop t)))
+        (catch _e (setq adrop t)))
+      (js-call assert :equal adrop t))
+    ;; Gemini snake_case input + countTokens
+    (let* ((gct (await (post-json "/v1beta/models/gemini-2.5-pro:countTokens"
+                         (js-object
+                           :generation_config (js-object :response_mime_type "application/json")
+                           :contents (js-array (js-object :role "user" :parts (js-array (js-object :text "count me"))))))))
+           (gctj (await (js-call gct :json))))
+      (js-call assert :equal (get gct :status) 200)
+      (js-call assert :equal (js-call (get gct :headers) :get "x-fakellm-simulated") "true")
+      (js-call assert :ok (> (get gctj :totalTokens) 0)))))
+
+  (test "record -> export scenario -> reload -> deterministic replay" (async ()
+    (await (admin-post "/__fake/queue" (js-array (js-object :text "rec-1") (js-object :text "rec-2"))))
+    (await (post-json "/v1/chat/completions" (js-object :model "gpt-4.1" :stream false :messages (js-array (js-object :role "user" :content "a")))))
+    (await (post-json "/v1/chat/completions" (js-object :model "gpt-4.1" :stream false :messages (js-array (js-object :role "user" :content "b")))))
+    (let* ((ex (await (get-url "/__fake/export?format=queue")))
+           (exj (await (js-call ex :json))))
+      (js-call assert :equal (get ex :status) 200)
+      (js-call assert :equal (js-length (get exj :queue)) 2)
+      (await (admin-post "/__fake/reset" (js-object)))
+      (await (admin-post "/__fake/scenario" (Object/assign (js-object :replace t) exj)))
+      (let* ((p1 (await (post-json "/v1/chat/completions" (js-object :model "gpt-4.1" :stream false :messages (js-array (js-object :role "user" :content "a"))))))
+             (j1 (await (js-call p1 :json)))
+             (p2 (await (post-json "/v1/chat/completions" (js-object :model "gpt-4.1" :stream false :messages (js-array (js-object :role "user" :content "b"))))))
+             (j2 (await (js-call p2 :json))))
+        (js-call assert :equal (get (get (aref (get j1 :choices) 0) :message) :content) "rec-1")
+        (js-call assert :equal (get (get (aref (get j2 :choices) 0) :message) :content) "rec-2")))))
+
+  (test "MCP HTTP GET 405, DELETE 200, version negotiation, export tool, and stdio proxy error" (async ()
+    (let* ((gm (await (get-url "/mcp")))
+           (dm (await (globalThis.fetch (str base-url "/mcp") (js-object :method "DELETE"))))
+           (init (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 1 :method "initialize"
+                                            :params (js-object :protocolVersion "2025-03-26")))))
+           (initj (await (js-call init :json))))
+      (js-call assert :equal (get gm :status) 405)
+      (js-call assert :equal (get dm :status) 200)
+      (js-call assert :equal (get (get initj :result) :protocolVersion) "2025-03-26"))
+    ;; fakellm_export_scenario tool
+    (await (post-json "/v1/chat/completions" (js-object :model "gpt-4.1" :stream false :messages (js-array (js-object :role "user" :content "x")))))
+    (let* ((er (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 2 :method "tools/call"
+                                          :params (js-object :name "fakellm_export_scenario" :arguments (js-object :format "rules"))))))
+           (ej (await (js-call er :json)))
+           (parsed (JSON/parse (get (aref (get (get ej :result) :content) 0) :text))))
+      (js-call assert :equal (js-length (get parsed :rules)) 1))
+    ;; stdio proxy returns JSON-RPC -32000 instead of crashing when upstream unreachable
+    (let ((child (spawn "./bin/fakellm" (js-array "mcp" "--quiet" "--server" "http://127.0.0.1:1")
+                   (js-object :stdio (js-array "pipe" "pipe" "pipe")))))
+      (try
+        (let* ((line-prom (new globalThis.Promise
+                            (lambda (resolve reject)
+                              (let ((rl (createInterface (js-object :input (get child :stdout))))
+                                    (tmo (globalThis.setTimeout (lambda () (funcall reject (new globalThis.Error "proxy timeout"))) 5000)))
+                                (js-call rl :on "line"
+                                  (lambda (line)
+                                    (globalThis.clearTimeout tmo)
+                                    (funcall resolve (JSON/parse line)))))))))
+          (js-call (get child :stdin) :write "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/list\"}\n")
+          (let ((reply (await line-prom)))
+            (js-call assert :equal (get reply :id) 77)
+            (js-call assert :equal (get (get reply :error) :code) -32000)))
+        (finally
+          (try (js-call child :kill "SIGTERM") (catch _e nil)))))))
 )

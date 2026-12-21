@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test-bun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: make check
+      - run: make build
+      - run: make test
+      - run: FAKELLM_RUNTIME=bun ./bin/fakellm smoke
+
+  test-node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: bun install --frozen-lockfile
+      - run: make build
+      - run: FAKELLM_RUNTIME=node ./bin/fakellm smoke
+      - run: |
+          if FAKELLM_RUNTIME=node ./bin/fakellm --unknown-flag >/dev/null 2>&1; then
+            echo "Expected non-zero exit for unknown flag" >&2
+            exit 1
+          fi
