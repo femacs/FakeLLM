@@ -1,0 +1,469 @@
+(module fakellm.virtual
+  (import "./util.eli" truthy? present? as-string str-lower str-trim str-includes?)
+  (import "./types.eli" normalize-plan)
+
+  (defconst VALID_PRESETS (js-array "smart" "coder" "reviewer" "concise" "echo" "chaos"))
+
+  (defun valid-preset? (name)
+    (js-call VALID_PRESETS :includes (str-lower (as-string name ""))))
+
+  (defun normalize-preset (name)
+    (let ((p (str-lower (as-string name "smart"))))
+      (if (valid-preset? p) p "smart")))
+
+  ;; Safe recursive-descent arithmetic parser (zero eval / Function)
+  (defun eval-arithmetic (input)
+    (let* ((s (as-string input ""))
+           (re (new globalThis.RegExp "(-?\\d+(?:\\.\\d+)?(?:\\s*[+\\-*/]\\s*-?\\d+(?:\\.\\d+)?)+)"))
+           (paren-re (new globalThis.RegExp "(\\([0-9+\\-*/.\\s()]+\\)(?:\\s*[+\\-*/]\\s*(?:\\([0-9+\\-*/.\\s()]+\\)|\\d+(?:\\.\\d+)?))+)"))
+           (pm (js-call paren-re :exec s))
+           (m (if (present? pm) pm (js-call re :exec s))))
+      (if (not (present? m))
+          nil
+        (let* ((expr (js-call (aref m 1) :replace (new globalThis.RegExp "\\s+" "g") ""))
+               (pos 0)
+               (len (js-length expr))
+               (peek (lambda () (if (< pos len) (js-call expr :charAt pos) "")))
+               (take (lambda ()
+                       (let ((ch (if (< pos len) (js-call expr :charAt pos) "")))
+                         (setq pos (1+ pos))
+                         ch)))
+               (parse-expr nil)
+               (parse-term nil)
+               (parse-factor nil))
+          (setq parse-factor
+            (lambda ()
+              (let ((ch (funcall peek)))
+                (cond
+                  ((= ch "+")
+                   (funcall take)
+                   (funcall parse-factor))
+                  ((= ch "-")
+                   (funcall take)
+                   (- 0 (funcall parse-factor)))
+                  ((= ch "(")
+                   (funcall take)
+                   (let ((v (funcall parse-expr)))
+                     (if (= (funcall peek) ")")
+                         (progn (funcall take) v)
+                       globalThis.NaN)))
+                  (t
+                   (let ((start pos))
+                     (while (and (< pos len)
+                                 (let ((c (js-call expr :charAt pos)))
+                                   (or (and (>= c "0") (<= c "9")) (= c "."))))
+                       (setq pos (1+ pos)))
+                     (if (= pos start)
+                         globalThis.NaN
+                       (globalThis.Number (js-call expr :slice start pos)))))))))
+          (setq parse-term
+            (lambda ()
+              (let ((left (funcall parse-factor)))
+                (while (and (Number/isFinite left)
+                            (let ((c (funcall peek))) (or (= c "*") (= c "/"))))
+                  (let* ((op (funcall take))
+                         (right (funcall parse-factor)))
+                    (if (not (Number/isFinite right))
+                        (setq left globalThis.NaN)
+                      (if (= op "*")
+                          (setq left (* left right))
+                        (if (= right 0)
+                            (setq left globalThis.NaN)
+                          (setq left (/ left right)))))))
+                left)))
+          (setq parse-expr
+            (lambda ()
+              (let ((left (funcall parse-term)))
+                (while (and (Number/isFinite left)
+                            (let ((c (funcall peek))) (or (= c "+") (= c "-"))))
+                  (let* ((op (funcall take))
+                         (right (funcall parse-term)))
+                    (if (not (Number/isFinite right))
+                        (setq left globalThis.NaN)
+                      (if (= op "+")
+                          (setq left (+ left right))
+                        (setq left (- left right))))))
+                left)))
+          (let ((res (funcall parse-expr)))
+            (if (and (= pos len) (Number/isFinite res))
+                (js-object :expr (aref m 1) :value (/ (Math/round (* res 1000000)) 1000000))
+              nil))))))
+
+  (defun extract-recall-fact (messages)
+    (if (not (Array/isArray messages))
+        nil
+      (let* ((limit (- (js-length messages) 1))
+             (found nil)
+             (patterns (js-array
+                         (new globalThis.RegExp "my name is\\s+([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)" "i")
+                         (new globalThis.RegExp "call me\\s+([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)" "i")
+                         (new globalThis.RegExp "remember(?:\\s+that)?\\s+([^\\n.!?]+)" "i")
+                         (new globalThis.RegExp "我叫\\s*([A-Za-z0-9_\\-\\u4e00-\\u9fff]+)")
+                         (new globalThis.RegExp "记住[：:\\s]*([^\\n。！？]+)")))
+             (i 0))
+        (while (< i limit)
+          (let* ((m (aref messages i))
+                 (role (str-lower (as-string (get m :role) "")))
+                 (txt (as-string (get m :text) "")))
+            (when (or (= role "user") (= role "human"))
+              (let ((pi 0))
+                (while (< pi (js-length patterns))
+                  (let ((hit (js-call (aref patterns pi) :exec txt)))
+                    (when (present? hit)
+                      (setq found (str-trim (aref hit 1)))))
+                  (setq pi (1+ pi))))))
+          (setq i (1+ i)))
+        found)))
+
+  (defun schema-default-value (prop-schema prompt step)
+    (if (not (and (present? prop-schema) (= (value-type prop-schema) "object")))
+        (str "simulated_" step)
+      (let ((t-name (str-lower (as-string (get prop-schema :type) "string"))))
+        (cond
+          ((present? (get prop-schema :enum))
+           (if (and (Array/isArray (get prop-schema :enum)) (> (js-length (get prop-schema :enum)) 0))
+               (aref (get prop-schema :enum) 0)
+             "simulated"))
+          ((or (= t-name "integer") (= t-name "number"))
+           (let ((calc (eval-arithmetic prompt)))
+             (if (present? calc) (get calc :value) step)))
+          ((= t-name "boolean") t)
+          ((= t-name "array") (js-array "simulated"))
+          ((= t-name "object") (js-object :simulated t))
+          (t (if (> (js-length prompt) 0)
+                 (js-call prompt :slice 0 80)
+               (str "simulated_value_" step)))))))
+
+  (defun build-json-reply (req prompt provider model step)
+    (let* ((raw-body (get req :raw_body))
+           (rf (and (present? raw-body) (get raw-body :response_format)))
+           (txt-cfg (and (present? raw-body) (get raw-body :text)))
+           (schema-obj (cond
+                         ((and (present? rf) (present? (get rf :json_schema)) (present? (get (get rf :json_schema) :schema)))
+                          (get (get rf :json_schema) :schema))
+                         ((and (present? txt-cfg) (present? (get txt-cfg :format)) (present? (get (get txt-cfg :format) :schema)))
+                          (get (get txt-cfg :format) :schema))
+                         (t nil)))
+           (calc (eval-arithmetic prompt)))
+      (if (and (present? schema-obj) (present? (get schema-obj :properties)))
+          (let* ((props (get schema-obj :properties))
+                 (keys (Object/keys props))
+                 (out (js-object))
+                 (i 0))
+            (while (< i (js-length keys))
+              (let ((k (aref keys i)))
+                (put out k (schema-default-value (aref props k) prompt step)))
+              (setq i (1+ i)))
+            (JSON/stringify out))
+        (let ((obj (js-object
+                     :simulated t
+                     :provider provider
+                     :model model
+                     :step step
+                     :answer (if (present? calc)
+                                 (str (get calc :expr) " = " (get calc :value))
+                               (str "Structured reply for: " (js-call prompt :slice 0 120)))
+                     :echo prompt)))
+          (when (present? calc)
+            (put obj :result (get calc :value)))
+          (JSON/stringify obj)))))
+
+  (defun find-tool-by-names (tools candidates)
+    (if (not (Array/isArray tools))
+        nil
+      (let ((found nil)
+            (i 0))
+        (while (and (nil? found) (< i (js-length tools)))
+          (let* ((tl (aref tools i))
+                 (nm (str-lower (as-string (get tl :name) ""))))
+            (when (js-call candidates :includes nm)
+              (setq found tl)))
+          (setq i (1+ i)))
+        found)))
+
+  (defun first-param-name (tool fallbacks)
+    (let* ((params (get tool :parameters))
+           (props (and (present? params) (get params :properties))))
+      (if (present? props)
+          (let ((i 0)
+                (found nil))
+            (while (and (nil? found) (< i (js-length fallbacks)))
+              (let ((cand (aref fallbacks i)))
+                (when (not (undefined? (aref props cand)))
+                  (setq found cand)))
+              (setq i (1+ i)))
+            (if (present? found)
+                found
+              (let ((ks (Object/keys props)))
+                (if (> (js-length ks) 0) (aref ks 0) (aref fallbacks 0)))))
+        (aref fallbacks 0))))
+
+  (defun extract-file-path (prompt)
+    (let* ((bt-re (new globalThis.RegExp "`([A-Za-z0-9_./\\-]+\\.[A-Za-z0-9]+)`"))
+           (ext-re (new globalThis.RegExp "\\b([A-Za-z0-9_./\\-]+\\.(?:json|eli|el|md|ts|tsx|js|mjs|py|rs|go|html|css|yml|yaml|toml|txt))\\b"))
+           (m1 (js-call bt-re :exec prompt))
+           (m2 (if (present? m1) m1 (js-call ext-re :exec prompt))))
+      (if (present? m2) (aref m2 1) nil)))
+
+  (defun extract-glob-pattern (prompt)
+    (let* ((g-re (new globalThis.RegExp "([A-Za-z0-9_./\\-]*\\*[A-Za-z0-9_./\\-*]*)"))
+           (m (js-call g-re :exec prompt)))
+      (if (present? m) (aref m 1) "**/*")))
+
+  (defun pick-tool-call (req prompt step)
+    (let* ((tools (get req :tools))
+           (lp (str-lower prompt)))
+      (if (or (not (Array/isArray tools)) (= (js-length tools) 0))
+          nil
+        (let ((call-id (str "call_virtual_" step)))
+          (cond
+            ((or (str-includes? lp "read ") (str-includes? lp "open ") (str-includes? lp "inspect ")
+                 (str-includes? lp "查看") (str-includes? lp "读取") (present? (extract-file-path prompt)))
+             (let ((tl (find-tool-by-names tools (js-array "read" "read_file" "view_file" "open_file")))
+                   (fp (or (extract-file-path prompt) "README.md")))
+               (if (present? tl)
+                   (let ((args (js-object))
+                         (pk (first-param-name tl (js-array "path" "file_path" "file" "filename"))))
+                     (put args pk fp)
+                     (js-array (js-object :id call-id :name (get tl :name) :arguments args)))
+                 nil)))
+            ((or (str-includes? lp "glob") (str-includes? lp "list files") (str-includes? lp "find files")
+                 (str-includes? lp "列出文件") (str-includes? lp "查找文件"))
+             (let ((tl (find-tool-by-names tools (js-array "glob" "list_files" "find_files" "ls"))))
+               (if (present? tl)
+                   (let ((args (js-object))
+                         (pk (first-param-name tl (js-array "pattern" "glob" "path" "query"))))
+                     (put args pk (extract-glob-pattern prompt))
+                     (js-array (js-object :id call-id :name (get tl :name) :arguments args)))
+                 nil)))
+            ((or (str-includes? lp "grep") (str-includes? lp "search ") (str-includes? lp "搜索"))
+             (let ((tl (find-tool-by-names tools (js-array "grep" "search" "search_files"))))
+               (if (present? tl)
+                   (let ((args (js-object))
+                         (pk (first-param-name tl (js-array "pattern" "query" "regex" "text"))))
+                     (put args pk "export")
+                     (js-array (js-object :id call-id :name (get tl :name) :arguments args)))
+                 nil)))
+            ((or (str-includes? lp "run ") (str-includes? lp "bash") (str-includes? lp "shell")
+                 (str-includes? lp "execute ") (str-includes? lp "运行"))
+             (let ((tl (find-tool-by-names tools (js-array "bash" "shell" "exec" "run_command"))))
+               (if (present? tl)
+                   (let ((args (js-object))
+                         (pk (first-param-name tl (js-array "command" "cmd" "script"))))
+                     (put args pk "pwd && ls -la")
+                     (js-array (js-object :id call-id :name (get tl :name) :arguments args)))
+                 nil)))
+            ((or (str-includes? lp "create ") (str-includes? lp "write ") (str-includes? lp "写入"))
+             (let ((tl (find-tool-by-names tools (js-array "write" "write_file" "create_file"))))
+               (if (present? tl)
+                   (let ((args (js-object))
+                         (pk (first-param-name tl (js-array "path" "file_path" "file"))))
+                     (put args pk (or (extract-file-path prompt) "virtual-note.txt"))
+                     (put args "content" "Generated by FakeLLM zero-AI virtual preset.\n")
+                     (js-array (js-object :id call-id :name (get tl :name) :arguments args)))
+                 nil)))
+            (t nil))))))
+
+  (defun code-snippet-for (lp)
+    (cond
+      ((or (str-includes? lp "eliscript") (str-includes? lp "elisp") (str-includes? lp "lisp"))
+       "```lisp\n(defun greet (name)\n  (str \"Hello, \" name \"!\"))\n```")
+      ((or (str-includes? lp "typescript") (str-includes? lp "javascript") (str-includes? lp "node") (str-includes? lp "bun"))
+       "```ts\nexport function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n```")
+      ((str-includes? lp "python")
+       "```python\ndef greet(name: str) -> str:\n    return f\"Hello, {name}!\"\n```")
+      ((str-includes? lp "rust")
+       "```rust\npub fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n```")
+      ((str-includes? lp "go ")
+       "```go\nfunc Greet(name string) string {\n    return \"Hello, \" + name + \"!\"\n}\n```")
+      ((str-includes? lp "sql")
+       "```sql\nSELECT id, name FROM items WHERE active = true ORDER BY created_at DESC LIMIT 20;\n```")
+      ((or (str-includes? lp "bash") (str-includes? lp "shell"))
+       "```sh\n#!/usr/bin/env sh\nset -eu\necho \"Hello from FakeLLM!\"\n```")
+      ((str-includes? lp "html")
+       "```html\n<section class=\"card\"><h2>FakeLLM</h2><p>Offline simulation ready.</p></section>\n```")
+      (t
+       "```ts\nexport const status = { simulated: true, mode: \"virtual\" };\n```")))
+
+  (defun build-thinking (provider model step effort budget prompt preset)
+    (let ((eff (str-lower (as-string effort ""))))
+      (cond
+        ((= eff "none") "")
+        ((or (= preset "echo") (= preset "concise")) "")
+        ((not (or (= provider "deepseek")
+                  (= provider "anthropic")
+                  (= provider "gemini")
+                  (= eff "low")
+                  (= eff "medium")
+                  (= eff "high")
+                  (present? budget)))
+         "")
+        (t
+         (let* ((short-p (js-call (as-string prompt "") :slice 0 60))
+                (trace (cond
+                         ((= eff "low")
+                          (str "Step " step ": intent checked on " provider "/" model "."))
+                         ((= eff "high")
+                          (str "Step " step " [high] on " provider "/" model " (preset=" preset "):\n"
+                               "1. Parsed prompt: " short-p "\n"
+                               "2. Checked tool schemas, response_format, and prior turns.\n"
+                               "3. Selected deterministic programmatic handler.\n"
+                               "4. Verified formatting and safety boundaries."))
+                         (t
+                          (str "Step " step " [medium] on " provider "/" model " (preset=" preset "): "
+                               "classified prompt \"" short-p "\" and picked programmatic reply.")))))
+           (if (and (= (value-type budget) "number") (> budget 0))
+               (js-call trace :slice 0 (Math/max 16 (Math/floor (/ budget 2))))
+             trace))))))
+
+  (defun summarize-tool-result (req provider model step preset)
+    (let* ((msgs (get req :messages))
+           (last (aref msgs (- (js-length msgs) 1)))
+           (raw-out (as-string (get last :text) ""))
+           (snippet (js-call raw-out :slice 0 280))
+           (calc (eval-arithmetic (as-string (get req :last_user_text) "")))
+           (is-err (or (str-includes? (str-lower raw-out) "error:")
+                       (str-includes? (str-lower raw-out) "not found")
+                       (str-includes? (str-lower raw-out) "failed"))))
+      (cond
+        ((= preset "concise")
+         (if (present? calc)
+             (str "Tool checked. " (get calc :expr) " = " (get calc :value))
+           (str "Tool OK: " (js-call snippet :slice 0 120))))
+        (is-err
+         (str "[FakeLLM:" provider "/" model " step=" step "] Observed a tool error:\n"
+              "```\n" snippet "\n```\n"
+              "Suggested next step: verify the path, permissions, or arguments and retry."))
+        (t
+         (str "[FakeLLM:" provider "/" model " step=" step "] Completed tool inspection.\n\n"
+              "- Observed output:\n```\n" snippet "\n```"
+              (if (present? calc)
+                  (str "\n- Calculated result: **" (get calc :expr) " = " (get calc :value) "**")
+                ""))))))
+
+  (defun count-images (req)
+    (let ((msgs (get req :messages))
+          (total 0)
+          (i 0))
+      (when (Array/isArray msgs)
+        (while (< i (js-length msgs))
+          (let ((imgs (get (aref msgs i) :images)))
+            (when (Array/isArray imgs)
+              (setq total (+ total (js-length imgs)))))
+          (setq i (1+ i))))
+      total))
+
+  (defun respond-virtual (store req bridge)
+    (let* ((preset (normalize-preset (or (and (present? bridge) (get bridge :preset)) (get store :preset) "smart")))
+           (provider (get req :provider))
+           (model (or (and (present? bridge) (get bridge :effective_model)) (get req :model)))
+           (effort (if (present? bridge) (get bridge :effective_reasoning_effort) (get req :reasoning_effort)))
+           (budget (if (present? bridge) (get bridge :effective_thinking_budget) (get req :thinking_budget)))
+           (step (or (get req :step) 1))
+           (prompt (as-string (get req :last_user_text) ""))
+           (lp (str-lower prompt))
+           (rf (str-lower (as-string (get req :response_format) "")))
+           (chunk-delay (or (get store :default_chunk_delay_ms) 0))
+           (ttft-delay (or (get store :default_latency_ms) 0)))
+      ;; Chaos preset injects deterministic 429 every 4th step for offline retry testing
+      (if (and (= preset "chaos") (= (% step 4) 0))
+          (normalize-plan
+            (js-object
+              :source "virtual:chaos"
+              :fault (js-object :status 429 :retry_after 1 :message "Chaos preset simulated rate limit"))
+            "virtual:chaos")
+        (let* ((source-tag (str "virtual:" preset))
+               (json-wanted (or (= rf "json_object") (= rf "json_schema") (= rf "application/json")))
+               (tool-calls (if (and (not json-wanted)
+                                    (not (= preset "echo"))
+                                    (not (= preset "reviewer"))
+                                    (not (truthy? (get req :last_is_tool_result))))
+                               (pick-tool-call req prompt step)
+                             nil))
+               (thinking (build-thinking provider model step effort budget prompt preset))
+               (sig (if (> (js-length thinking) 0) (str "sig_virtual_" step) ""))
+               (text (cond
+                       (json-wanted
+                        (build-json-reply req prompt provider model step))
+                       ((truthy? tool-calls)
+                        "")
+                       ((truthy? (get req :last_is_tool_result))
+                        (summarize-tool-result req provider model step preset))
+                       ((str-includes? prompt "[TEST_REFUSAL]")
+                        "I cannot fulfill this request because it triggered the simulated safety policy check (`[TEST_REFUSAL]`).")
+                       ((= preset "echo")
+                        (str "[FakeLLM:" provider "/" model " step=" step "] Echo: " prompt))
+                       ((= preset "concise")
+                        (let ((calc (eval-arithmetic prompt)))
+                          (if (present? calc)
+                              (str (get calc :value))
+                            (str "OK (step " step "): " (js-call prompt :slice 0 80)))))
+                       ((= preset "reviewer")
+                        (str "## Code Review\n\n"
+                             "**Verdict**: Looks mostly clean with minor follow-ups.\n\n"
+                             "### Findings\n"
+                             "1. Confirm error paths preserve actionable diagnostics.\n"
+                             "2. Verify boundary tests cover empty and oversized inputs.\n\n"
+                             "### Suggested Fixes\n"
+                             "- Add targeted regression assertions for the reviewed behavior."))
+                       ((= preset "coder")
+                        (str "Here is a minimal implementation sketch:\n\n"
+                             (code-snippet-for lp)
+                             "\n\nRun your check/test suite after integrating this change."))
+                       ((str-includes? lp "markdown")
+                        (str "# FakeLLM Markdown Sample\n\n"
+                             "> Verified via `" provider "` / `" model "` (preset: `" preset "`)\n\n"
+                             "> [!NOTE]\n> Deterministic callout body.\n\n"
+                             "- [x] Streaming SSE chunks\n- [x] Tool-call schema fidelity\n\n"
+                             "| Item | Status |\n| --- | :---: |\n| Stream | OK |\n| 中文对齐 | 完成 |\n\n"
+                             "````markdown\n```python\nprint(\"nested fence ok\")\n```\n````\n\n"
+                             "Inline double backticks: ``code with ` tick``.\n\n"
+                             "See [Example](https://example.com), inline math $x + 1$, and price \\$100."))
+                       ((truthy? (get req :has_image))
+                        (str "[FakeLLM:" provider "/" model " step=" step "] Received "
+                             (count-images req) " image attachment(s). Multimodal envelope parsed cleanly."))
+                       ((present? (eval-arithmetic prompt))
+                        (let ((calc (eval-arithmetic prompt)))
+                          (str (get calc :expr) " = **" (get calc :value) "**")))
+                       ((or (str-includes? lp "review") (str-includes? lp "audit") (str-includes? lp "审查") (str-includes? lp "检查"))
+                        (str "## Review Summary\n\n"
+                             "**Verdict**: Pass with minor notes.\n\n"
+                             "### Findings\n"
+                             "- Request parsed cleanly on `" provider "` / `" model "`.\n"
+                             "- No blocking syntax or schema issues detected in prompt.\n\n"
+                             "### Suggested Fixes\n"
+                             "- Keep regression tests aligned with the documented contract."))
+                       ((or (str-includes? lp "translate") (str-includes? lp "翻译"))
+                        (str "[Simulated Translation] " (js-call prompt :slice 0 180)))
+                       ((or (str-includes? lp "summarize") (str-includes? lp "summary") (str-includes? lp "总结"))
+                        (str "## Summary\n\n- Topic: " (js-call prompt :slice 0 80)
+                             "\n- Turns observed: " (js-length (get req :messages))
+                             "\n- Status: simulated offline without external AI."))
+                       ((or (str-includes? lp "write a ") (str-includes? lp "implement ")
+                            (str-includes? lp "function") (str-includes? lp "snippet") (str-includes? lp "写一个"))
+                        (str "Here is a deterministic example:\n\n" (code-snippet-for lp)))
+                       ((or (str-includes? lp "what is my name") (str-includes? lp "what did i ask you to remember")
+                            (str-includes? lp "我叫什么") (str-includes? lp "记得"))
+                        (let ((fact (extract-recall-fact (get req :messages))))
+                          (if (present? fact)
+                              (str "Based on our earlier turn, you mentioned: **" fact "**.")
+                            "I do not see a saved name or fact in the earlier turns yet.")))
+                       ((or (= (str-trim lp) "hi") (= (str-trim lp) "hello") (= (str-trim lp) "hey")
+                            (= (str-trim lp) "你好") (str-includes? lp "hello!"))
+                        (str "Hello! I am FakeLLM running in zero-AI `" preset "` mode (emulating `" provider "/" model "`). "
+                             "Try math (`24 * 17`), `markdown`, code review, JSON mode, or tool calls."))
+                       (t
+                        (str "[FakeLLM:" provider "/" model " step=" step "] Echo: " prompt)))))
+          (normalize-plan
+            (js-object
+              :source source-tag
+              :text text
+              :thinking thinking
+              :signature sig
+              :tool_calls (or tool-calls (js-array))
+              :chunk_size 16
+              :chunk_delay_ms chunk-delay
+              :ttft_delay_ms ttft-delay)
+            source-tag)))))
+
+  (export VALID_PRESETS valid-preset? normalize-preset eval-arithmetic respond-virtual))

@@ -298,7 +298,7 @@
            (list-resp (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 2 :method "tools/list"))))
            (list-json (await (js-call list-resp :json))))
       (js-call assert :equal (get (get (get init-json :result) :serverInfo) :name) "fakellm")
-      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 15))
+      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 20))
     ;; Register model-less tool driver peers (e.g., opencode & pi with no model configured)
     (await (post-json "/mcp"
              (js-object :jsonrpc "2.0" :id 20 :method "tools/call"
@@ -566,4 +566,130 @@
             (js-call assert :equal (get (get reply :error) :code) -32000)))
         (finally
           (try (js-call child :kill "SIGTERM") (catch _e nil)))))))
+
+  (test "zero-AI smart mode: math, tool-call+summary, json schema, recall, refusal, presets" (async ()
+    ;; Math
+    (let* ((mr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "What is 24 * 17?"))))))
+           (mj (await (js-call mr :json))))
+      (js-call assert :ok (js-call (get (get (aref (get mj :choices) 0) :message) :content) :includes "408")))
+    ;; Tool-call emission + tool-result summary
+    (let* ((tr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :tools (js-array (js-object :type "function" :function (js-object :name "read" :parameters (js-object :type "object" :properties (js-object :path (js-object :type "string"))))))
+                          :messages (js-array (js-object :role "user" :content "Read package.json"))))))
+           (tj (await (js-call tr :json)))
+           (tc0 (aref (get (get (aref (get tj :choices) 0) :message) :tool_calls) 0)))
+      (js-call assert :equal (get (get tc0 :function) :name) "read")
+      (js-call assert :ok (js-call (get (get tc0 :function) :arguments) :includes "package.json")))
+    (let* ((ts (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array
+                                      (js-object :role "user" :content "Read package.json and calculate 24 * 17")
+                                      (js-object :role "assistant" :content "" :tool_calls (js-array (js-object :id "c1" :type "function" :function (js-object :name "read" :arguments "{}"))))
+                                      (js-object :role "tool" :tool_call_id "c1" :content "{\"name\":\"@femacs/fakellm\"}"))))))
+           (tsj (await (js-call ts :json)))
+           (tstxt (get (get (aref (get tsj :choices) 0) :message) :content)))
+      (js-call assert :ok (js-call tstxt :includes "@femacs/fakellm"))
+      (js-call assert :ok (js-call tstxt :includes "408")))
+    ;; JSON Schema property generation
+    (let* ((jr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :response_format (js-object :type "json_schema"
+                                             :json_schema (js-object :name "ans"
+                                                            :schema (js-object :type "object"
+                                                                      :properties (js-object
+                                                                                    :score (js-object :type "integer")
+                                                                                    :ok (js-object :type "boolean")
+                                                                                    :tags (js-object :type "array")))))
+                          :messages (js-array (js-object :role "user" :content "score 3 + 4"))))))
+           (jj (await (js-call jr :json)))
+           (jp (JSON/parse (get (get (aref (get jj :choices) 0) :message) :content))))
+      (js-call assert :equal (get jp :score) 7)
+      (js-call assert :equal (get jp :ok) t)
+      (js-call assert :ok (Array/isArray (get jp :tags))))
+    ;; Multi-turn recall & [TEST_REFUSAL]
+    (let* ((rr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array
+                                      (js-object :role "user" :content "My name is Ada")
+                                      (js-object :role "assistant" :content "Nice to meet you!")
+                                      (js-object :role "user" :content "What is my name?"))))))
+           (rj (await (js-call rr :json)))
+           (ref (await (post-json "/v1/chat/completions"
+                         (js-object :model "gpt-4.1" :stream false
+                           :messages (js-array (js-object :role "user" :content "[TEST_REFUSAL] nope"))))))
+           (refj (await (js-call ref :json))))
+      (js-call assert :ok (js-call (get (get (aref (get rj :choices) 0) :message) :content) :includes "Ada"))
+      (js-call assert :ok (js-call (get (get (aref (get refj :choices) 0) :message) :content) :includes "cannot fulfill")))
+    ;; Preset switch via admin + x-fakellm-preset header
+    (await (admin-post "/__fake/preset" (js-object :preset "reviewer")))
+    (let* ((rv (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "check this"))))))
+           (rvj (await (js-call rv :json)))
+           (cd (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "python snippet")))
+                        (js-object "x-fakellm-preset" "coder"))))
+           (cdj (await (js-call cd :json))))
+      (js-call assert :ok (js-call (get (get (aref (get rvj :choices) 0) :message) :content) :includes "Verdict"))
+      (js-call assert :ok (js-call (get (get (aref (get cdj :choices) 0) :message) :content) :includes "```python")))
+    (await (admin-post "/__fake/preset" (js-object :preset "smart")))))
+
+  (test "two-ended bridge: backends, routes, header routing, backend_id filter, and virtual fallback" (async ()
+    ;; Register virtual coder backend + MCP backend + external failing backend with virtual fallback
+    (await (admin-post "/__fake/backends"
+             (js-object :id "be-coder" :kind "virtual" :tool "builtin" :preset "coder" :reasoning_effort "low")))
+    (await (admin-post "/__fake/backends"
+             (js-object :id "be-mcp-ds" :kind "mcp" :tool "antigravity" :has_model t
+               :model "deepseek-reasoner" :reasoning_effort "high" :context_window 8000 :context_strategy "sliding_window")))
+    (await (admin-post "/__fake/backends"
+             (js-object :id "be-ext-fb" :kind "external" :tool "broken-hook"
+               :driver_url "http://127.0.0.1:1/unreachable" :fallback "virtual" :preset "concise")))
+    (await (admin-post "/__fake/routes"
+             (js-object :id "rt-ds" :match (js-object :provider "deepseek") :backend "be-mcp-ds")))
+    ;; Header override routes OpenAI request to be-coder
+    (let* ((hr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "rust function")))
+                        (js-object "x-fakellm-backend" "be-coder"))))
+           (hj (await (js-call hr :json))))
+      (js-call assert :ok (js-call (get (get (aref (get hj :choices) 0) :message) :content) :includes "```rust")))
+    ;; Fallback to virtual when external backend fails
+    (let* ((fb (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "calculate 9 * 9")))
+                        (js-object "x-fakellm-backend" "be-ext-fb"))))
+           (fbj (await (js-call fb :json))))
+      (js-call assert :equal (get fb :status) 200)
+      (js-call assert :ok (js-call (get (get (aref (get fbj :choices) 0) :message) :content) :includes "81")))
+    ;; Route sends DeepSeek request to be-mcp-ds with backend_id filter and bridge envelope
+    (let ((ds-p (post-json "/deepseek/v1/chat/completions"
+                  (js-object :model "deepseek-chat" :stream false
+                    :messages (js-array (js-object :role "user" :content "Bridge me"))))))
+      (let* ((wr (await (post-json "/mcp"
+                          (js-object :jsonrpc "2.0" :id 99 :method "tools/call"
+                            :params (js-object :name "fakellm_wait_pending"
+                                      :arguments (js-object :backend_id "be-mcp-ds" :timeout_ms 5000))))))
+             (wj (await (js-call wr :json)))
+             (item (JSON/parse (get (aref (get (get wj :result) :content) 0) :text))))
+        (js-call assert :equal (get (get item :bridge) :backend_id) "be-mcp-ds")
+        (js-call assert :equal (get (get item :bridge) :tool) "antigravity")
+        (js-call assert :equal (get (get item :bridge) :effective_model) "deepseek-reasoner")
+        (js-call assert :equal (get (get item :bridge) :effective_reasoning_effort) "high")
+        (await (post-json "/mcp"
+                 (js-object :jsonrpc "2.0" :id 100 :method "tools/call"
+                   :params (js-object :name "fakellm_respond"
+                             :arguments (js-object :id (get item :id) :text "Bridged MCP OK"))))))
+      (let* ((dr (await ds-p))
+             (dj (await (js-call dr :json))))
+        (js-call assert :equal (get dr :status) 200)
+        (js-call assert :equal (get (get (aref (get dj :choices) 0) :message) :content) "Bridged MCP OK")))
+    ;; MCP fakellm_set_preset & list backends/routes
+    (let* ((br (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 101 :method "tools/call" :params (js-object :name "fakellm_list_backends" :arguments (js-object))))))
+           (bj (await (js-call br :json)))
+           (blist (JSON/parse (get (aref (get (get bj :result) :content) 0) :text))))
+      (js-call assert :ok (>= (js-length blist) 4)))))
 )

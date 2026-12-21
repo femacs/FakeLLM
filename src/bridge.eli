@@ -1,0 +1,305 @@
+(module fakellm.bridge
+  (import "./util.eli" truthy? present? as-string str-lower str-includes? estimate-tokens)
+  (import "./store.eli" get-backend matches-route-pattern?)
+
+  (defconst VALID_BACKEND_KINDS (js-array "virtual" "mcp" "external"))
+  (defconst VALID_CONTEXT_STRATEGIES (js-array "full" "sliding_window" "head_tail"))
+  (defconst VALID_EFFORTS (js-array "inherit" "none" "low" "medium" "high"))
+
+  (defun valid-backend-kind? (k)
+    (js-call VALID_BACKEND_KINDS :includes (str-lower (as-string k ""))))
+
+  (defun valid-context-strategy? (s)
+    (js-call VALID_CONTEXT_STRATEGIES :includes (str-lower (as-string s ""))))
+
+  (defun valid-effort? (e)
+    (js-call VALID_EFFORTS :includes (str-lower (as-string e ""))))
+
+  (defun estimate-msg-tokens (msg)
+    (let ((tok 4))
+      (setq tok (+ tok (estimate-tokens (as-string (get msg :text) ""))))
+      (setq tok (+ tok (estimate-tokens (as-string (get msg :thinking) ""))))
+      (when (and (Array/isArray (get msg :tool_calls)) (> (js-length (get msg :tool_calls)) 0))
+        (setq tok (+ tok (estimate-tokens (JSON/stringify (get msg :tool_calls))))))
+      tok))
+
+  ;; Group assistant(tool_calls) with subsequent tool messages so trimming never orphans tool results.
+  (defun group-message-turns (messages)
+    (let ((groups (js-array))
+          (i 0)
+          (len (js-length messages)))
+      (while (< i len)
+        (let* ((m (aref messages i))
+               (role (str-lower (as-string (get m :role) "")))
+               (tcs (get m :tool_calls))
+               (grp (js-array m)))
+          (setq i (1+ i))
+          (when (and (= role "assistant") (Array/isArray tcs) (> (js-length tcs) 0))
+            (while (and (< i len) (= (str-lower (as-string (get (aref messages i) :role) "")) "tool"))
+              (js-call grp :push (aref messages i))
+              (setq i (1+ i))))
+          (js-call groups :push grp)))
+      groups))
+
+  (defun flatten-groups (groups)
+    (let ((out (js-array))
+          (gi 0))
+      (while (< gi (js-length groups))
+        (let ((g (aref groups gi))
+              (mi 0))
+          (while (< mi (js-length g))
+            (js-call out :push (aref g mi))
+            (setq mi (1+ mi))))
+        (setq gi (1+ gi)))
+      out))
+
+  (defun sum-group-tokens (grp)
+    (let ((sum 0)
+          (i 0))
+      (while (< i (js-length grp))
+        (setq sum (+ sum (estimate-msg-tokens (aref grp i))))
+        (setq i (1+ i)))
+      sum))
+
+  (defun shape-context-messages (messages context-window strategy)
+    (let* ((orig (if (Array/isArray messages) messages (js-array)))
+           (strat (if (valid-context-strategy? strategy) (str-lower strategy) "full"))
+           (cw (if (and (= (value-type context-window) "number") (Number/isFinite context-window) (> context-window 0))
+                   (Math/floor context-window)
+                 0))
+           (orig-len (js-length orig))
+           (sys-msgs (js-array))
+           (conv-msgs (js-array))
+           (i 0))
+      (while (< i orig-len)
+        (let* ((m (aref orig i))
+               (r (str-lower (as-string (get m :role) ""))))
+          (if (or (= r "system") (= r "developer"))
+              (js-call sys-msgs :push m)
+            (js-call conv-msgs :push m)))
+        (setq i (1+ i)))
+      (let* ((sys-tok (sum-group-tokens sys-msgs))
+             (all-tok (+ sys-tok (sum-group-tokens conv-msgs))))
+        (if (or (= strat "full") (= cw 0) (<= all-tok cw))
+            (js-object
+              :messages orig
+              :meta (js-object
+                      :original_messages orig-len
+                      :forwarded_messages orig-len
+                      :estimated_tokens all-tok
+                      :context_window cw
+                      :strategy strat
+                      :trimmed false))
+          (let* ((budget (Math/max 16 (- cw sys-tok)))
+                 (groups (group-message-turns conv-msgs))
+                 (glen (js-length groups))
+                 (kept (js-array))
+                 (used 0))
+            (if (= strat "head_tail")
+                (when (> glen 0)
+                  (let* ((head (aref groups 0))
+                         (head-tok (sum-group-tokens head))
+                         (tail (js-array))
+                         (ti (- glen 1)))
+                    (js-call kept :push head)
+                    (setq used head-tok)
+                    (while (and (> ti 0) (or (= (js-length tail) 0) (<= (+ used (sum-group-tokens (aref groups ti))) budget)))
+                      (let ((g (aref groups ti)))
+                        (js-call tail :unshift g)
+                        (setq used (+ used (sum-group-tokens g))))
+                      (setq ti (- ti 1)))
+                    (let ((k 0))
+                      (while (< k (js-length tail))
+                        (js-call kept :push (aref tail k))
+                        (setq k (1+ k))))))
+              ;; sliding_window: always keep the newest group, then walk backwards while within budget
+              (let ((ti (- glen 1)))
+                (while (and (>= ti 0) (or (= (js-length kept) 0) (<= (+ used (sum-group-tokens (aref groups ti))) budget)))
+                  (let ((g (aref groups ti)))
+                    (js-call kept :unshift g)
+                    (setq used (+ used (sum-group-tokens g))))
+                  (setq ti (- ti 1)))))
+            (let* ((final-msgs (js-call sys-msgs :concat (flatten-groups kept)))
+                   (final-tok (+ sys-tok used)))
+              (js-object
+                :messages final-msgs
+                :meta (js-object
+                        :original_messages orig-len
+                        :forwarded_messages (js-length final-msgs)
+                        :estimated_tokens final-tok
+                        :context_window cw
+                        :strategy strat
+                        :trimmed (< (js-length final-msgs) orig-len)))))))))
+
+  (defun route-matches-request? (route req)
+    (let ((m (and (present? route) (get route :match)))
+          (ok t))
+      (when (and (present? m) (= (value-type m) "object"))
+        (when (and ok (present? (get m :provider)))
+          (unless (= (str-lower (get req :provider)) (str-lower (as-string (get m :provider))))
+            (setq ok false)))
+        (when (and ok (present? (get m :protocol)))
+          (unless (= (str-lower (get req :protocol)) (str-lower (as-string (get m :protocol))))
+            (setq ok false)))
+        (when (and ok (present? (get m :model)))
+          (unless (matches-route-pattern? (get req :model) (get m :model))
+            (setq ok false)))
+        (when (and ok (present? (get m :path)))
+          (unless (matches-route-pattern? (get req :path) (get m :path))
+            (setq ok false)))
+        (when (and ok (present? (get m :header)) (= (value-type (get m :header)) "object"))
+          (let* ((ho (get m :header))
+                 (hn (str-lower (as-string (get ho :name) "")))
+                 (hv (str-lower (as-string (get ho :value) "")))
+                 (actual (str-lower (as-string (aref (get req :raw_headers) hn) ""))))
+            (unless (str-includes? actual hv)
+              (setq ok false)))))
+      ok))
+
+  (defun resolve-bridge-target (store req)
+    (let* ((hdrs (get req :raw_headers))
+           (hdr-backend (if (truthy? (get store :allow_trigger_headers))
+                            (get hdrs "x-fakellm-backend")
+                          nil))
+           (hdr-preset (if (truthy? (get store :allow_trigger_headers))
+                           (get hdrs "x-fakellm-preset")
+                         nil)))
+      (cond
+        ((and (present? hdr-backend) (present? (get-backend store hdr-backend)))
+         (js-object :backend (get-backend store hdr-backend)
+           :override (if (present? hdr-preset) (js-object :preset hdr-preset) (js-object))
+           :matched_by "header"))
+        (t
+         (let ((routes (get store :routes))
+               (i 0)
+               (hit nil))
+           (while (and (nil? hit) (Array/isArray routes) (< i (js-length routes)))
+             (let ((rt (aref routes i)))
+               (when (and (route-matches-request? rt req) (present? (get-backend store (get rt :backend))))
+                 (setq hit (js-object
+                             :backend (get-backend store (get rt :backend))
+                             :override (or (get rt :override) (js-object))
+                             :route_id (get rt :id)
+                             :matched_by "route"))))
+             (setq i (1+ i)))
+           (if (present? hit)
+               (progn
+                 (when (present? hdr-preset)
+                   (put (get hit :override) :preset hdr-preset))
+                 hit)
+             (let* ((mode (str-lower (as-string (get store :mode) "virtual")))
+                    (default-be (cond
+                                  ((or (= mode "mcp") (= mode "manual"))
+                                   (js-object
+                                     :id "mcp-default"
+                                     :kind "mcp"
+                                     :tool "mcp"
+                                     :has_model false
+                                     :model ""
+                                     :context_window 0
+                                     :context_strategy "full"
+                                     :reasoning_effort "inherit"
+                                     :thinking_budget nil
+                                     :temperature nil
+                                     :max_tokens nil
+                                     :system_prompt ""
+                                     :preset (or (get store :preset) "smart")
+                                     :fallback "none"))
+                                  ((= mode "external")
+                                   (js-object
+                                     :id "external-default"
+                                     :kind "external"
+                                     :tool "external"
+                                     :has_model false
+                                     :model ""
+                                     :context_window 0
+                                     :context_strategy "full"
+                                     :reasoning_effort "inherit"
+                                     :thinking_budget nil
+                                     :temperature nil
+                                     :max_tokens nil
+                                     :system_prompt ""
+                                     :preset (or (get store :preset) "smart")
+                                     :driver_cmd (get store :driver_cmd)
+                                     :driver_url (get store :driver_url)
+                                     :fallback "none"))
+                                  (t
+                                   (or (get-backend store "virtual-default")
+                                       (js-object
+                                         :id "virtual-default"
+                                         :kind "virtual"
+                                         :tool "builtin"
+                                         :has_model false
+                                         :model ""
+                                         :context_window 0
+                                         :context_strategy "full"
+                                         :reasoning_effort "inherit"
+                                         :thinking_budget nil
+                                         :temperature nil
+                                         :max_tokens nil
+                                         :system_prompt ""
+                                         :preset (or (get store :preset) "smart")
+                                         :fallback "none"))))))
+               (js-object :backend default-be
+                 :override (if (present? hdr-preset) (js-object :preset hdr-preset) (js-object))
+                 :matched_by "mode"))))))))
+
+  (defun build-bridge-envelope (store req target)
+    (let* ((be (get target :backend))
+           (ov (or (get target :override) (js-object)))
+           (eff-model (cond
+                        ((and (present? (get ov :model)) (> (js-length (as-string (get ov :model))) 0)) (as-string (get ov :model)))
+                        ((and (present? (get be :model)) (> (js-length (as-string (get be :model))) 0)) (as-string (get be :model)))
+                        (t (get req :model))))
+           (raw-effort (if (present? (get ov :reasoning_effort)) (get ov :reasoning_effort) (get be :reasoning_effort)))
+           (eff-effort (if (and (present? raw-effort) (not (= (str-lower (as-string raw-effort)) "inherit")))
+                           (str-lower (as-string raw-effort))
+                         (get req :reasoning_effort)))
+           (eff-budget (cond
+                         ((= (value-type (get ov :thinking_budget)) "number") (get ov :thinking_budget))
+                         ((= (value-type (get be :thinking_budget)) "number") (get be :thinking_budget))
+                         (t (get req :thinking_budget))))
+           (eff-temp (cond
+                       ((= (value-type (get ov :temperature)) "number") (get ov :temperature))
+                       ((= (value-type (get be :temperature)) "number") (get be :temperature))
+                       (t (get req :temperature))))
+           (eff-max-tok (cond
+                          ((= (value-type (get ov :max_tokens)) "number") (get ov :max_tokens))
+                          ((= (value-type (get be :max_tokens)) "number") (get be :max_tokens))
+                          (t (get req :max_tokens))))
+           (eff-cw (cond
+                     ((= (value-type (get ov :context_window)) "number") (get ov :context_window))
+                     ((= (value-type (get be :context_window)) "number") (get be :context_window))
+                     (t 0)))
+           (eff-strat (as-string (or (get ov :context_strategy) (get be :context_strategy)) "full"))
+           (eff-preset (as-string (or (get ov :preset) (get be :preset) (get store :preset)) "smart"))
+           (shaped (shape-context-messages (get req :messages) eff-cw eff-strat)))
+      (js-object
+        :backend_id (get be :id)
+        :backend_kind (get be :kind)
+        :tool (as-string (get be :tool) "generic")
+        :has_model (truthy? (get be :has_model))
+        :matched_by (get target :matched_by)
+        :route_id (or (get target :route_id) nil)
+        :effective_model eff-model
+        :effective_reasoning_effort (or eff-effort nil)
+        :effective_thinking_budget (if (= (value-type eff-budget) "number") eff-budget nil)
+        :effective_temperature (if (= (value-type eff-temp) "number") eff-temp nil)
+        :effective_max_tokens (if (= (value-type eff-max-tok) "number") eff-max-tok nil)
+        :system_prompt (as-string (get be :system_prompt) "")
+        :preset eff-preset
+        :fallback (as-string (get be :fallback) "none")
+        :driver_cmd (or (get be :driver_cmd) (get store :driver_cmd) nil)
+        :driver_url (or (get be :driver_url) (get store :driver_url) nil)
+        :context (get shaped :meta)
+        :messages (get shaped :messages)
+        :tools (get req :tools)
+        :frontend (js-object
+                    :provider (get req :provider)
+                    :protocol (get req :protocol)
+                    :model (get req :model)
+                    :path (get req :path)))))
+
+  (export VALID_BACKEND_KINDS VALID_CONTEXT_STRATEGIES VALID_EFFORTS
+          valid-backend-kind? valid-context-strategy? valid-effort?
+          shape-context-messages resolve-bridge-target build-bridge-envelope))

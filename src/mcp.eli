@@ -4,7 +4,9 @@
           read-body write-json)
   (import "./store.eli" status-snapshot list-requests get-request list-pending
           wait-pending resolve-pending enqueue-item add-rule set-global-fault
-          register-driver load-scenario-object export-scenario reset-store)
+          register-driver register-backend list-backends add-route list-routes set-preset
+          load-scenario-object export-scenario reset-store)
+  (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
 
   (defconst MCP_PROTOCOL_VERSION "2025-03-26")
   (defconst SUPPORTED_MCP_VERSIONS (js-array "2024-11-05" "2025-03-26" "2025-06-18"))
@@ -26,12 +28,15 @@
                        :properties (js-object :id (js-object :type "string"))
                        :required (js-array "id")))
       (js-object :name "fakellm_list_pending"
-        :description "List incoming LLM requests currently held awaiting an external MCP response."
-        :inputSchema (js-object :type "object" :properties (js-object)))
-      (js-object :name "fakellm_wait_pending"
-        :description "Long-poll until an incoming LLM request arrives in mcp/manual mode."
+        :description "List incoming LLM requests currently held awaiting an external MCP response (optionally filtered by backend_id)."
         :inputSchema (js-object :type "object"
-                       :properties (js-object :timeout_ms (js-object :type "integer"))))
+                       :properties (js-object :backend_id (js-object :type "string"))))
+      (js-object :name "fakellm_wait_pending"
+        :description "Long-poll until an incoming LLM request arrives in mcp/manual mode (optionally filtered by backend_id)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :timeout_ms (js-object :type "integer")
+                                     :backend_id (js-object :type "string"))))
       (js-object :name "fakellm_respond"
         :description "Fulfill a held pending LLM request with text, thinking, signature, tool_calls, usage, or a fault error."
         :inputSchema (js-object :type "object"
@@ -118,12 +123,56 @@
         :inputSchema (js-object :type "object"
                        :properties (js-object
                                      :tool (js-object :type "string"))))
+      (js-object :name "fakellm_register_backend"
+        :description "Register a bridge backend profile (virtual, mcp, or external) pairing tool, model, context window/strategy, reasoning effort, and fallback."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :id (js-object :type "string")
+                                     :kind (js-object :type "string")
+                                     :tool (js-object :type "string")
+                                     :has_model (js-object :type "boolean")
+                                     :model (js-object :type "string")
+                                     :context_window (js-object :type "integer")
+                                     :context_strategy (js-object :type "string")
+                                     :reasoning_effort (js-object :type "string")
+                                     :thinking_budget (js-object :type "integer")
+                                     :temperature (js-object :type "number")
+                                     :max_tokens (js-object :type "integer")
+                                     :system_prompt (js-object :type "string")
+                                     :preset (js-object :type "string")
+                                     :driver_cmd (js-object :type "string")
+                                     :driver_url (js-object :type "string")
+                                     :fallback (js-object :type "string")
+                                     :notes (js-object :type "string"))
+                       :required (js-array "id")))
+      (js-object :name "fakellm_list_backends"
+        :description "List all registered bridge backend profiles."
+        :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_set_route"
+        :description "Add a frontend-to-backend route rule with optional model/effort/context/preset overrides."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :id (js-object :type "string")
+                                     :match (js-object :type "object")
+                                     :backend (js-object :type "string")
+                                     :override (js-object :type "object"))
+                       :required (js-array "match" "backend")))
+      (js-object :name "fakellm_list_routes"
+        :description "List all active bridge routing rules."
+        :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_set_preset"
+        :description "Set the default zero-AI programmatic simulator preset (smart, coder, reviewer, concise, echo, chaos)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object :preset (js-object :type "string"))
+                       :required (js-array "preset")))
       (js-object :name "fakellm_reset"
-        :description "Clear captured requests, queue, rules (unless keep_rules=true), prefix cache, drivers (unless keep_drivers=true), and pending items."
+        :description "Clear captured requests, queue, rules (unless keep_rules=true), prefix cache, drivers (unless keep_drivers=true), backends/routes (unless kept), and pending items."
         :inputSchema (js-object :type "object"
                        :properties (js-object
                                      :keep_rules (js-object :type "boolean")
-                                     :keep_drivers (js-object :type "boolean"))))))
+                                     :keep_drivers (js-object :type "boolean")
+                                     :keep_backends (js-object :type "boolean")
+                                     :keep_routes (js-object :type "boolean"))))))
 
   (defun tool-result (payload &rest __opt)
     (let ((is-err (if (undefined? (aref __opt 0)) false (truthy? (aref __opt 0)))))
@@ -144,10 +193,10 @@
                (tool-result found)
              (tool-result (js-object :error "request not found" :id (get a :id)) t))))
         ((= name "fakellm_list_pending")
-         (tool-result (list-pending store)))
+         (tool-result (list-pending store (get a :backend_id))))
         ((= name "fakellm_wait_pending")
          (let ((timeout (if (= (value-type (get a :timeout_ms)) "number") (get a :timeout_ms) 30000)))
-           (let ((item (await (wait-pending store timeout))))
+           (let ((item (await (wait-pending store timeout (get a :backend_id)))))
              (tool-result (if (present? item) item (js-object :timeout t :pending nil))))))
         ((= name "fakellm_respond")
          (let* ((id (as-string (get a :id) ""))
@@ -181,6 +230,21 @@
          (tool-result (status-snapshot store)))
         ((= name "fakellm_export_scenario")
          (tool-result (export-scenario store a)))
+        ((= name "fakellm_register_backend")
+         (tool-result (register-backend store a)))
+        ((= name "fakellm_list_backends")
+         (tool-result (list-backends store)))
+        ((= name "fakellm_set_route")
+         (tool-result (add-route store a)))
+        ((= name "fakellm_list_routes")
+         (tool-result (list-routes store)))
+        ((= name "fakellm_set_preset")
+         (let ((p (as-string (get a :preset) "")))
+           (if (not (valid-preset? p))
+               (tool-result (js-object :error "invalid preset" :valid VALID_PRESETS) t)
+             (progn
+               (set-preset store (normalize-preset p))
+               (tool-result (status-snapshot store))))))
         ((= name "fakellm_connect_info")
          (let* ((tool (str-lower (as-string (get a :tool) "generic")))
                 (base (let ((u (as-string (get store :base_url) "")))

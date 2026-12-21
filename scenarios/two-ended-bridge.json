@@ -1,0 +1,44 @@
+{
+  "mode": "virtual",
+  "preset": "smart",
+  "backends": [
+    {
+      "id": "ds-reasoner-mcp",
+      "kind": "mcp",
+      "tool": "antigravity",
+      "has_model": true,
+      "model": "deepseek-reasoner",
+      "context_window": 32000,
+      "context_strategy": "sliding_window",
+      "reasoning_effort": "high",
+      "thinking_budget": 8192,
+      "fallback": "virtual",
+      "preset": "smart",
+      "notes": "Routes DeepSeek requests to an MCP-connected AI tool with high reasoning depth and virtual fallback."
+    },
+    {
+      "id": "zero-ai-coder",
+      "kind": "virtual",
+      "tool": "builtin",
+      "has_model": false,
+      "preset": "coder",
+      "reasoning_effort": "low",
+      "context_window": 16000,
+      "context_strategy": "head_tail",
+      "notes": "Zero-AI programmatic coding preset."
+    }
+  ],
+  "routes": [
+    {
+      "id": "route-deepseek-mcp",
+      "match": { "provider": "deepseek", "model": "deepseek-reasoner" },
+      "backend": "ds-reasoner-mcp",
+      "override": { "reasoning_effort": "high" }
+    },
+    {
+      "id": "route-openai-coder",
+      "match": { "provider": "openai", "model": "gpt-4.*" },
+      "backend": "zero-ai-coder"
+    }
+  ]
+}

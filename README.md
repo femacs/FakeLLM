@@ -18,6 +18,7 @@
 
   <p>
     <a href="#quick-start">Quick Start</a> ·
+    <a href="#two-ended-architecture">Two-Ended Architecture</a> ·
     <a href="#features">Features</a> ·
     <a href="#record--replay">Record &amp; Replay</a> ·
     <a href="#design-boundary">Design Boundary</a> ·
@@ -73,6 +74,57 @@ curl -sS http://127.0.0.1:8787/v1/chat/completions \
 
 ---
 
+## Two-Ended Architecture
+
+FakeLLM cleanly separates **what API your client talks to**, **how requests are routed and shaped**, and **where responses come from**:
+
+```text
+Client / Agent Under Test
+   (OpenAI Chat / Responses, Anthropic Messages, Gemini, DeepSeek, Embeddings)
+            │
+            ▼  Frontend Provider API Facade (X-FakeLLM-Simulated: true)
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       Middle Bridge (src/bridge.eli)                    │
+│  • Routes by provider / protocol / model / path / x-fakellm-backend     │
+│  • Free pairing: backend tool, model, reasoning_effort, thinking_budget │
+│  • Pair-preserving context shaping (full / sliding_window / head_tail)  │
+│  • Optional fallback: "virtual" when an MCP/external backend errors     │
+└──────────────┬──────────────────────────┬───────────────────────────────┘
+               │                          │
+               ▼                          ▼
+  Zero-AI Programmatic Presets     External AI Tool Backends
+  (src/virtual.eli)                (MCP / CLI JSON / Webhook JSON)
+  smart | coder | reviewer         opencode | pi | codex | claude-code
+  concise | echo | chaos           or any user-supplied tool adapter
+```
+
+### Zero-AI Smart Presets (`--preset <name>`)
+
+Run FakeLLM with zero external AI dependencies:
+
+- `smart` *(default)*: safe arithmetic evaluator (no `eval`), JSON Schema property population, schema-aware agent tool-call synthesis (`read`, `glob`, `grep`, `bash`, `write`) + tool-result summaries, vision image counting, review/audit templates, multi-language code snippets, rich Markdown/CJK/LaTeX stress fixture, multi-turn fact recall, and `[TEST_REFUSAL]`.
+- `coder`: code-first fenced snippets across Eliscript, TypeScript, Python, Rust, Go, SQL, Shell, and HTML.
+- `reviewer`: structured `Verdict` / `Findings` / `Suggested Fixes` code reviews.
+- `concise`: terse single-line outputs and bare numeric math answers.
+- `echo`: raw echo without synthetic reasoning traces.
+- `chaos`: deterministic `429` (`Retry-After: 1`) every 4th step for offline retry validation.
+
+### Pairing Frontend APIs with Backend Tools &amp; Parameters
+
+```sh
+# Load a two-ended routing scenario (OpenAI/DeepSeek/Anthropic/Gemini -> custom backends)
+./bin/fakellm serve --port 8787 --scenario scenarios/two-ended-bridge.json
+
+# Or configure default bridge overrides directly via CLI flags
+./bin/fakellm serve --port 8787 --mode virtual --preset coder \
+  --backend-tool builtin --backend-model deepseek-reasoner \
+  --context-window 16000 --reasoning-effort high
+```
+
+Backends and routes can also be managed live via `/__fake/backends`, `/__fake/routes`, `/__fake/preset`, the `/__fake/ui` Control Console, or MCP (`fakellm_register_backend`, `fakellm_list_backends`, `fakellm_set_route`, `fakellm_list_routes`, `fakellm_set_preset`).
+
+---
+
 ## Features
 
 - **5 Major Wire Protocols (Streaming SSE &amp; Non-Streaming JSON)**
@@ -88,9 +140,9 @@ curl -sS http://127.0.0.1:8787/v1/chat/completions \
   - Header triggers: `x-fakellm-fault` and `x-fakellm-delay-ms`
 - **Tool-Driven &amp; Model-Agnostic Modes**
   - **Virtual / Scenario**: FIFO queue, regex/step/tool-result rules, deterministic SHA-256 prefix-cache hits, valid JSON replies for `response_format` (`json_object` / `json_schema` / `application/json`), smart Markdown &amp; tool-result echoes
-  - **MCP Server (stdio + Streamable HTTP `/mcp`)**: 15 tools with protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`); hold incoming requests in `mcp` mode, wait via `fakellm_wait_pending`, respond live with `fakellm_respond`, export captured traffic via `fakellm_export_scenario`, and register model-agnostic driver peers via `fakellm_register_driver`
-  - **Open External Driver Contract**: user-supplied `--driver-cmd` (JSON stdin→stdout) or `--driver-url` (JSON HTTP POST webhook) — zero hardcoded vendor CLI wrappers
-- **Control API &amp; Built-in Console**: `GET /healthz`, `/__fake/health`, `/__fake/requests`, `/__fake/requests/:id`, `/__fake/pending`, `/__fake/drivers`, `/__fake/queue`, `/__fake/rules`, `/__fake/fault`, `/__fake/mode`, `/__fake/scenario`, `/__fake/export?format=queue|rules&download=1`, `/__fake/reset`, and the live Web UI at `/__fake/ui` (or `/`) featuring draft-preserving polling, pause/resume refresh, quick enqueue, quick fault replies, and clickable JSON request inspection
+  - **MCP Server (stdio + Streamable HTTP `/mcp`)**: 20 tools with protocol version negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`); hold incoming requests in `mcp` mode (with optional `backend_id` filtering on `fakellm_wait_pending` / `fakellm_list_pending`), respond live with `fakellm_respond`, manage presets/backends/routes live, export captured traffic via `fakellm_export_scenario`, and register model-agnostic driver peers via `fakellm_register_driver`
+  - **Open External Driver Contract**: user-supplied `--driver-cmd` (JSON stdin→stdout) or `--driver-url` (JSON HTTP POST webhook) receiving the enriched `bridge` envelope — zero hardcoded vendor CLI wrappers
+- **Control API &amp; Built-in Console**: `GET /healthz`, `/__fake/health`, `/__fake/requests`, `/__fake/requests/:id`, `/__fake/pending`, `/__fake/drivers`, `/__fake/backends`, `/__fake/routes`, `/__fake/preset`, `/__fake/queue`, `/__fake/rules`, `/__fake/fault`, `/__fake/mode`, `/__fake/scenario`, `/__fake/export?format=queue|rules&download=1`, `/__fake/reset`, and the live Web UI at `/__fake/ui` (or `/`) featuring preset buttons, backend/route management, bridge metadata badges, draft-preserving polling, pause/resume refresh, quick enqueue, quick fault replies, and clickable JSON request inspection
 
 ---
 

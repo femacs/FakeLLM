@@ -12,6 +12,7 @@
       (js-object
         :started_at (now-ms)
         :mode (as-string (get opts :mode) "virtual")
+        :preset (as-string (get opts :preset) "smart")
         :base_url (as-string (get opts :base_url) "")
         :expected_api_key (if (present? (get opts :expected_api_key)) (as-string (get opts :expected_api_key)) "")
         :default_latency_ms (if (= (value-type (get opts :default_latency_ms)) "number") (get opts :default_latency_ms) 0)
@@ -21,6 +22,26 @@
         :driver_cmd (if (present? (get opts :driver_cmd)) (as-string (get opts :driver_cmd)) nil)
         :driver_url (if (present? (get opts :driver_url)) (as-string (get opts :driver_url)) nil)
         :drivers (new globalThis.Map)
+        :backends (let ((bm (new globalThis.Map)))
+                    (js-call bm :set "virtual-default"
+                      (js-object
+                        :id "virtual-default"
+                        :kind "virtual"
+                        :tool "builtin"
+                        :has_model false
+                        :model ""
+                        :context_window 0
+                        :context_strategy "full"
+                        :reasoning_effort "inherit"
+                        :thinking_budget nil
+                        :temperature nil
+                        :max_tokens nil
+                        :system_prompt ""
+                        :preset (as-string (get opts :preset) "smart")
+                        :fallback "none"
+                        :notes "Default built-in zero-AI programmatic simulator."))
+                    bm)
+        :routes (js-array)
         :step_counter 0
         :provider_steps (new globalThis.Map)
         :requests (js-array)
@@ -56,6 +77,7 @@
                     :error err-msg
                     :summary (summarize-request req)
                     :request req
+                    :bridge (if (and (present? plan) (present? (get plan :bridge))) (get plan :bridge) nil)
                     :plan (if (present? plan) plan nil)
                     :response_preview (if (present? plan)
                                           (js-object
@@ -97,6 +119,18 @@
                 :duration_ms (get r :duration_ms)
                 :source (get r :source)
                 :fault (get r :fault)
+                :bridge (if (present? (get r :bridge))
+                            (let ((b (get r :bridge)))
+                              (js-object
+                                :backend_id (get b :backend_id)
+                                :backend_kind (get b :backend_kind)
+                                :tool (get b :tool)
+                                :effective_model (get b :effective_model)
+                                :effective_reasoning_effort (get b :effective_reasoning_effort)
+                                :preset (get b :preset)
+                                :matched_by (get b :matched_by)
+                                :context (get b :context)))
+                          nil)
                 :summary summary
                 :response_preview (get r :response_preview)))))
         (setq i (1+ i)))
@@ -319,20 +353,30 @@
     (js-object
       :id (get entry :id)
       :created_at (get entry :created_at)
+      :bridge (or (get entry :bridge) nil)
       :request (summarize-request (get entry :request))
       :full_request (get entry :request)))
 
-  (defun list-pending (store)
-    (let ((out (js-array)))
+  (defun pending-matches-backend? (entry backend-id)
+    (if (or (not (present? backend-id)) (= (js-length (as-string backend-id "")) 0))
+        t
+      (let ((br (get entry :bridge)))
+        (and (present? br) (= (as-string (get br :backend_id) "") (as-string backend-id ""))))))
+
+  (defun list-pending (store &rest __opt)
+    (let ((backend-id (if (undefined? (aref __opt 0)) nil (aref __opt 0)))
+          (out (js-array)))
       (js-call (get store :pending) :forEach
         (lambda (entry _id)
-          (js-call out :push (serialize-pending-item entry))))
+          (when (pending-matches-backend? entry backend-id)
+            (js-call out :push (serialize-pending-item entry)))))
       out))
 
   (defun hold-request (store req &rest __opt)
     (let* ((timeout-ms (if (and (= (value-type (aref __opt 0)) "number") (> (aref __opt 0) 0))
                            (aref __opt 0)
                          (get store :hold_timeout_ms)))
+           (bridge (if (undefined? (aref __opt 1)) nil (aref __opt 1)))
            (id (get req :id)))
       (new globalThis.Promise
         (lambda (resolve _reject)
@@ -349,29 +393,40 @@
                          :id id
                          :created_at (iso-now)
                          :request req
+                         :bridge bridge
                          :resolve resolve
                          :timer timer)))
             (js-call (get store :pending) :set id entry)
-            (let ((waiters (js-call (get store :pending_waiters) :splice 0))
+            (let ((waiters (get store :pending_waiters))
+                  (remaining (js-array))
                   (serialized (serialize-pending-item entry))
                   (i 0))
               (while (< i (js-length waiters))
                 (let ((w (aref waiters i)))
-                  (globalThis.clearTimeout (get w :timer))
-                  (funcall (get w :resolve) serialized))
-                (setq i (1+ i)))))))))
+                  (if (pending-matches-backend? entry (get w :backend_id))
+                      (progn
+                        (globalThis.clearTimeout (get w :timer))
+                        (funcall (get w :resolve) serialized))
+                    (js-call remaining :push w)))
+                (setq i (1+ i)))
+              (put store :pending_waiters remaining)))))))
 
   (defun wait-pending (store &rest __opt)
     (let ((timeout-ms (if (and (= (value-type (aref __opt 0)) "number") (> (aref __opt 0) 0))
                           (aref __opt 0)
                         30000))
-          (pmap (get store :pending)))
-      (if (> (get pmap :size) 0)
-          (let ((first-entry (get (js-call (js-call pmap :values) :next) :value)))
-            (Promise/resolve (serialize-pending-item first-entry)))
+          (backend-id (if (undefined? (aref __opt 1)) nil (aref __opt 1)))
+          (pmap (get store :pending))
+          (match-entry nil))
+      (js-call pmap :forEach
+        (lambda (entry _id)
+          (when (and (nil? match-entry) (pending-matches-backend? entry backend-id))
+            (setq match-entry entry))))
+      (if (present? match-entry)
+          (Promise/resolve (serialize-pending-item match-entry))
         (new globalThis.Promise
           (lambda (resolve)
-            (let ((waiter (js-object :resolve resolve :timer nil)))
+            (let ((waiter (js-object :resolve resolve :backend_id backend-id :timer nil)))
               (let* ((timer (globalThis.setTimeout
                              (lambda ()
                                (let* ((ws (get store :pending_waiters))
@@ -462,13 +517,120 @@
             (setq i (1+ i)))
           (js-object :mode "virtual" :queue queue)))))
 
+  (defun matches-route-pattern? (haystack pattern)
+    (matches-pattern? haystack pattern))
+
+  (defun register-backend (store spec)
+    (let* ((bmap (get store :backends))
+           (id (if (and (present? spec) (present? (get spec :id)))
+                   (as-string (get spec :id))
+                 (new-id "be")))
+           (entry (js-object
+                    :id id
+                    :kind (str-lower (as-string (and spec (get spec :kind)) "virtual"))
+                    :tool (as-string (and spec (get spec :tool)) "generic")
+                    :has_model (if (and (present? spec) (not (undefined? (get spec :has_model))))
+                                   (truthy? (get spec :has_model))
+                                 false)
+                    :model (as-string (and spec (get spec :model)) "")
+                    :context_window (if (and (present? spec) (= (value-type (get spec :context_window)) "number"))
+                                        (get spec :context_window)
+                                      0)
+                    :context_strategy (str-lower (as-string (and spec (get spec :context_strategy)) "full"))
+                    :reasoning_effort (str-lower (as-string (and spec (get spec :reasoning_effort)) "inherit"))
+                    :thinking_budget (if (and (present? spec) (= (value-type (get spec :thinking_budget)) "number"))
+                                         (get spec :thinking_budget)
+                                       nil)
+                    :temperature (if (and (present? spec) (= (value-type (get spec :temperature)) "number"))
+                                     (get spec :temperature)
+                                   nil)
+                    :max_tokens (if (and (present? spec) (= (value-type (get spec :max_tokens)) "number"))
+                                    (get spec :max_tokens)
+                                  nil)
+                    :system_prompt (as-string (and spec (get spec :system_prompt)) "")
+                    :preset (str-lower (as-string (and spec (get spec :preset)) (or (get store :preset) "smart")))
+                    :driver_cmd (if (and (present? spec) (present? (get spec :driver_cmd))) (as-string (get spec :driver_cmd)) nil)
+                    :driver_url (if (and (present? spec) (present? (get spec :driver_url))) (as-string (get spec :driver_url)) nil)
+                    :fallback (str-lower (as-string (and spec (get spec :fallback)) "none"))
+                    :notes (as-string (and spec (get spec :notes)) "")
+                    :updated_at (iso-now))))
+      (js-call bmap :set id entry)
+      entry))
+
+  (defun get-backend (store id)
+    (let ((bmap (get store :backends))
+          (k (as-string id "")))
+      (if (js-call bmap :has k) (js-call bmap :get k) nil)))
+
+  (defun list-backends (store)
+    (let ((out (js-array)))
+      (js-call (get store :backends) :forEach
+        (lambda (entry _id)
+          (js-call out :push entry)))
+      out))
+
+  (defun unregister-backend (store id)
+    (let ((bmap (get store :backends))
+          (k (as-string id "")))
+      (if (and (not (= k "virtual-default")) (js-call bmap :has k))
+          (progn
+            (js-call bmap :delete k)
+            t)
+        false)))
+
+  (defun add-route (store spec)
+    (let* ((routes (get store :routes))
+           (route (js-object
+                    :id (if (and (present? spec) (present? (get spec :id)))
+                            (as-string (get spec :id))
+                          (new-id "rt"))
+                    :match (if (and (present? spec) (present? (get spec :match)) (= (value-type (get spec :match)) "object"))
+                               (get spec :match)
+                             (js-object))
+                    :backend (as-string (and spec (get spec :backend)) "virtual-default")
+                    :override (if (and (present? spec) (present? (get spec :override)) (= (value-type (get spec :override)) "object"))
+                                  (get spec :override)
+                                (js-object)))))
+      (js-call routes :push route)
+      route))
+
+  (defun list-routes (store)
+    (get store :routes))
+
+  (defun clear-routes (store)
+    (put store :routes (js-array))
+    t)
+
+  (defun set-preset (store preset)
+    (let ((p (str-lower (as-string preset "smart"))))
+      (put store :preset p)
+      (let ((def-be (get-backend store "virtual-default")))
+        (when (present? def-be)
+          (put def-be :preset p)))
+      p))
+
   (defun load-scenario-object (store obj)
     (when (truthy? (get obj :replace))
       (put store :queue (js-array))
       (put store :rules (js-array))
+      (put store :routes (js-array))
       (put store :global_fault nil))
     (when (present? (get obj :mode))
       (put store :mode (as-string (get obj :mode))))
+    (when (present? (get obj :preset))
+      (set-preset store (get obj :preset)))
+    (when (Array/isArray (get obj :backends))
+      (let ((bes (get obj :backends))
+            (bi 0))
+        (while (< bi (js-length bes))
+          (register-backend store (aref bes bi))
+          (setq bi (1+ bi)))))
+    (when (Array/isArray (get obj :routes))
+      (let ((rts (get obj :routes))
+            (ri 0))
+        (while (< ri (js-length rts))
+          (add-route store (aref rts ri))
+          (setq ri (1+ ri)))))
     (when (present? (get obj :api_key))
       (put store :expected_api_key (as-string (get obj :api_key))))
     (when (= (value-type (get obj :latency_ms)) "number")
@@ -525,7 +687,9 @@
                      (aref __opt 0)
                    (js-object)))
            (keep-rules (truthy? (get opts :keep_rules)))
-           (keep-drivers (if (undefined? (get opts :keep_drivers)) false (truthy? (get opts :keep_drivers)))))
+           (keep-drivers (if (undefined? (get opts :keep_drivers)) false (truthy? (get opts :keep_drivers))))
+           (keep-backends (if (undefined? (get opts :keep_backends)) false (truthy? (get opts :keep_backends))))
+           (keep-routes (if (undefined? (get opts :keep_routes)) false (truthy? (get opts :keep_routes)))))
       (put store :step_counter 0)
       (js-call (get store :provider_steps) :clear)
       (put store :requests (js-array))
@@ -535,6 +699,13 @@
         (put store :rules (js-array)))
       (unless keep-drivers
         (js-call (get store :drivers) :clear))
+      (unless keep-backends
+        (let ((def-be (get-backend store "virtual-default")))
+          (js-call (get store :backends) :clear)
+          (when (present? def-be)
+            (js-call (get store :backends) :set "virtual-default" def-be))))
+      (unless keep-routes
+        (put store :routes (js-array)))
       (put store :global_fault nil)
       (js-call (get store :prefix_cache) :clear)
       (js-call (get store :pending) :forEach
@@ -565,23 +736,30 @@
     (js-object
       :ok t
       :mode (get store :mode)
+      :preset (get store :preset)
       :base_url (get store :base_url)
       :uptime_ms (- (now-ms) (get store :started_at))
       :requests_count (js-length (get store :requests))
       :step_counter (get store :step_counter)
       :queue_length (js-length (get store :queue))
       :rules_count (js-length (get store :rules))
+      :backends_count (get (get store :backends) :size)
+      :routes_count (js-length (get store :routes))
       :pending_count (get (get store :pending) :size)
       :pending_ids (Array/from (js-call (get store :pending) :keys))
       :global_fault (get store :global_fault)
       :expected_api_key_set (> (js-length (get store :expected_api_key)) 0)
       :driver_cmd (get store :driver_cmd)
       :driver_url (get store :driver_url)
-      :drivers (list-drivers store)))
+      :drivers (list-drivers store)
+      :backends (list-backends store)
+      :routes (list-routes store)))
 
   (export create-store next-step-counts record-request list-requests get-request
           cache-lookup-and-update enqueue-item dequeue-item clear-queue
-          add-rule clear-rules match-rule set-global-fault consume-global-fault
+          add-rule clear-rules match-rule matches-route-pattern? set-global-fault consume-global-fault
           list-pending hold-request wait-pending resolve-pending
           register-driver list-drivers unregister-driver
+          register-backend get-backend list-backends unregister-backend
+          add-route list-routes clear-routes set-preset
           load-scenario-object export-scenario close-store reset-store status-snapshot))

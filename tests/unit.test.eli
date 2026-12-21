@@ -10,6 +10,8 @@
           cache-lookup-and-update register-driver list-drivers unregister-driver
           record-request export-scenario reset-store set-global-fault consume-global-fault)
   (import "../src/driver.eli" parse-external-output)
+  (import "../src/virtual.eli" VALID_PRESETS eval-arithmetic respond-virtual)
+  (import "../src/bridge.eli" shape-context-messages)
   (import "../src/main.eli" parse-args format-connect-snippet)
   (import "../src/mcp.eli" MCP_TOOLS handle-jsonrpc)
   (import "../src/server.eli" match-gemini-path)
@@ -113,7 +115,7 @@
     (let ((snippet (format-connect-snippet "pi" "127.0.0.1" 9090)))
       (js-call assert :ok (js-call snippet :includes "X-FakeLLM-Simulated: true"))
       (js-call assert :ok (js-call snippet :includes "http://127.0.0.1:9090/mcp")))
-    (js-call assert :equal (js-length MCP_TOOLS) 15)
+    (js-call assert :equal (js-length MCP_TOOLS) 20)
     (let* ((store (create-store))
            (err-reply (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 9 :method "nonexistent/method")))))
       (js-call assert :equal (get (get err-reply :error) :code) -32601))))
@@ -161,4 +163,57 @@
       (js-call assert :equal (get (get r1 :result) :protocolVersion) "2024-11-05")
       (js-call assert :equal (get (get r2 :result) :protocolVersion) "2025-03-26")
       (js-call assert :equal (get (get r3 :result) :protocolVersion) "2025-03-26"))))
+
+  (test "zero-AI virtual presets, arithmetic parser, thinking depth, chaos, and bridge context shaper" (lambda ()
+    ;; safe arithmetic parser
+    (js-call assert :equal (get (eval-arithmetic "calculate 24 * 17") :value) 408)
+    (js-call assert :equal (get (eval-arithmetic "(10 + 5) * 2") :value) 30)
+    (js-call assert :equal (eval-arithmetic "10 / 0") nil)
+    (js-call assert :equal (js-length VALID_PRESETS) 6)
+    ;; thinking depth scaling
+    (let ((store (create-store (js-object :mode "virtual" :preset "smart")))
+          (req-hi (make-canonical-request
+                    (js-object :provider "deepseek" :model "deepseek-reasoner" :reasoning_effort "high"
+                      :messages (js-array (js-object :role "user" :text "hello")))))
+          (req-none (make-canonical-request
+                      (js-object :provider "deepseek" :model "deepseek-reasoner" :reasoning_effort "none"
+                        :messages (js-array (js-object :role "user" :text "hello")))))
+          (req-low (make-canonical-request
+                     (js-object :provider "deepseek" :model "deepseek-reasoner" :reasoning_effort "low"
+                       :messages (js-array (js-object :role "user" :text "hello"))))))
+      (let ((p-hi (respond-virtual store req-hi nil))
+            (p-low (respond-virtual store req-low nil))
+            (p-none (respond-virtual store req-none nil)))
+        (js-call assert :ok (> (js-length (get p-hi :thinking)) (js-length (get p-low :thinking))))
+        (js-call assert :equal (get p-none :thinking) "")))
+    ;; chaos preset injects deterministic 429 on step 4
+    (let ((cstore (create-store (js-object :mode "virtual" :preset "chaos")))
+          (creq (make-canonical-request (js-object :provider "openai" :model "gpt-4.1" :messages (js-array (js-object :role "user" :text "ping"))))))
+      (put creq :step 4)
+      (let ((cp (respond-virtual cstore creq nil)))
+        (js-call assert :equal (get (get cp :fault) :status) 429)))
+    ;; CLI validation for new bridge/preset flags
+    (let ((o (parse-args (js-array "serve" "--preset" "coder" "--backend-tool" "opencode" "--backend-model" "m1" "--context-window" "8192" "--reasoning-effort" "high"))))
+      (js-call assert :equal (get o :preset) "coder")
+      (js-call assert :equal (get o :backend_tool) "opencode")
+      (js-call assert :equal (get o :context_window) 8192)
+      (js-call assert :equal (get o :reasoning_effort) "high"))
+    (js-call assert :throws (lambda () (parse-args (js-array "--preset" "nope"))))
+    (js-call assert :throws (lambda () (parse-args (js-array "--reasoning-effort" "ultra"))))
+    ;; pair-preserving context shaper never orphans tool messages
+    (let ((msgs (js-array
+                  (js-object :role "system" :text "sys")
+                  (js-object :role "user" :text (js-call "old turn " :repeat 20))
+                  (js-object :role "assistant" :text "" :tool_calls (js-array (js-object :id "tc1" :name "read" :arguments "{}")))
+                  (js-object :role "tool" :tool_call_id "tc1" :text (js-call "tool out " :repeat 20))
+                  (js-object :role "user" :text "final question"))))
+      (let* ((sw (shape-context-messages msgs 60 "sliding_window"))
+             (ht (shape-context-messages msgs 80 "head_tail"))
+             (sw-msgs (get sw :messages)))
+        (js-call assert :equal (get (get sw :meta) :trimmed) t)
+        (js-call assert :equal (get (get ht :meta) :trimmed) t)
+        ;; Verify no orphaned tool message at index 1
+        (let ((roles (js-call sw-msgs :map (lambda (m) (get m :role)))))
+          (js-call assert :equal (aref roles 0) "system")
+          (js-call assert :ok (not (= (aref roles 1) "tool"))))))))
 )

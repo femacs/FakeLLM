@@ -1,9 +1,10 @@
 (module fakellm.driver
   (import "node:child_process" spawn)
-  (import "./util.eli" truthy? present? as-string str-lower str-trim
-          str-includes? safe-json-parse sleep-ms)
+  (import "./util.eli" truthy? present? as-string str-trim safe-json-parse sleep-ms)
   (import "./types.eli" normalize-plan normalize-fault)
   (import "./store.eli" consume-global-fault dequeue-item match-rule hold-request)
+  (import "./virtual.eli" respond-virtual)
+  (import "./bridge.eli" resolve-bridge-target build-bridge-envelope)
 
   (defun extract-header-fault (store req)
     (if (not (truthy? (get store :allow_trigger_headers)))
@@ -42,7 +43,28 @@
             (normalize-plan src-obj source))
         (normalize-plan (js-object :text trimmed :source source) source))))
 
-  (defun run-cli-driver (cmd req timeout-ms)
+  (defun build-external-payload (req bridge)
+    (js-object
+      :id (get req :id)
+      :provider (get req :provider)
+      :protocol (get req :protocol)
+      :model (if (present? bridge) (get bridge :effective_model) (get req :model))
+      :reasoning_effort (if (present? bridge) (get bridge :effective_reasoning_effort) (get req :reasoning_effort))
+      :thinking_budget (if (present? bridge) (get bridge :effective_thinking_budget) (get req :thinking_budget))
+      :temperature (if (present? bridge) (get bridge :effective_temperature) (get req :temperature))
+      :max_tokens (if (present? bridge) (get bridge :effective_max_tokens) (get req :max_tokens))
+      :system (if (and (present? bridge) (> (js-length (as-string (get bridge :system_prompt) "")) 0))
+                  (if (> (js-length (as-string (get req :system) "")) 0)
+                      (str (get bridge :system_prompt) "\n\n" (get req :system))
+                    (get bridge :system_prompt))
+                (get req :system))
+      :messages (if (present? bridge) (get bridge :messages) (get req :messages))
+      :tools (get req :tools)
+      :last_user_text (get req :last_user_text)
+      :response_format (get req :response_format)
+      :bridge bridge))
+
+  (defun run-cli-driver (cmd req bridge timeout-ms)
     (new globalThis.Promise
       (lambda (resolve)
         (let* ((child (spawn "sh" (js-array "-c" cmd)
@@ -87,19 +109,11 @@
                                               :message (str "External driver exited " code ": " (str-trim (or stderr stdout)))))
                           "external"))
                     (funcall resolve (parse-external-output stdout "external")))))))
-          (let ((payload (JSON/stringify
-                           (js-object
-                             :id (get req :id)
-                             :provider (get req :provider)
-                             :model (get req :model)
-                             :system (get req :system)
-                             :messages (get req :messages)
-                             :tools (get req :tools)
-                             :last_user_text (get req :last_user_text)))))
+          (let ((payload (JSON/stringify (build-external-payload req bridge))))
             (js-call (get child :stdin) :write payload)
             (js-call (get child :stdin) :end))))))
 
-  (defasync run-webhook-driver (url req timeout-ms)
+  (defasync run-webhook-driver (url req bridge timeout-ms)
     (let* ((controller (new globalThis.AbortController))
            (timer (globalThis.setTimeout (lambda () (js-call controller :abort)) timeout-ms)))
       (try
@@ -107,7 +121,7 @@
                               (js-object
                                 :method "POST"
                                 :headers (js-object "Content-Type" "application/json")
-                                :body (JSON/stringify req)
+                                :body (JSON/stringify (build-external-payload req bridge))
                                 :signal (get controller :signal)))))
                (body-text (await (js-call resp :text))))
           (if (not (truthy? (get resp :ok)))
@@ -124,68 +138,36 @@
         (finally
           (globalThis.clearTimeout timer)))))
 
-  (defasync run-external-driver (store req)
-    (let* ((driver-url (get store :driver_url))
-           (driver-cmd (get store :driver_cmd))
+  (defasync run-external-driver (store req bridge)
+    (let* ((driver-url (or (and (present? bridge) (get bridge :driver_url)) (get store :driver_url)))
+           (driver-cmd (or (and (present? bridge) (get bridge :driver_cmd)) (get store :driver_cmd)))
            (timeout-ms (or (get store :hold_timeout_ms) 120000)))
       (cond
         ((and (present? driver-url) (> (js-length driver-url) 0))
-         (await (run-webhook-driver driver-url req timeout-ms)))
+         (await (run-webhook-driver driver-url req bridge timeout-ms)))
         ((and (present? driver-cmd) (> (js-length driver-cmd) 0))
-         (await (run-cli-driver driver-cmd req timeout-ms)))
+         (await (run-cli-driver driver-cmd req bridge timeout-ms)))
         (t
          (normalize-plan
            (js-object :fault (js-object :status 500
                                :message "mode=external requires --driver-cmd or --driver-url (user-supplied open driver contract)"))
            "external")))))
 
-  (defun virtual-respond (store req)
-    (let* ((prompt (as-string (get req :last_user_text) ""))
-           (lower-p (str-lower prompt))
-           (provider (get req :provider))
-           (model (get req :model))
-           (step (or (get req :step) 1))
-           (rf (str-lower (as-string (get req :response_format) "")))
-           (text (cond
-                   ((or (= rf "json_object") (= rf "json_schema") (= rf "application/json"))
-                    (JSON/stringify
-                      (js-object
-                        :simulated t
-                        :provider provider
-                        :model model
-                        :step step
-                        :echo prompt)))
-                   ((truthy? (get req :last_is_tool_result))
-                    (let* ((msgs (get req :messages))
-                           (last (aref msgs (- (js-length msgs) 1)))
-                           (tool-out (js-call (as-string (get last :text) "") :slice 0 240)))
-                      (str "[FakeLLM:" provider "/" model " step=" step "] Observed tool result: " tool-out)))
-                   ((str-includes? lower-p "markdown")
-                    (str "# FakeLLM Markdown Sample\n\n"
-                         "> Verified via `" provider "` / `" model "`\n\n"
-                         "> [!NOTE]\n> Deterministic callout body.\n\n"
-                         "| Item | Status |\n| --- | :---: |\n| Stream | OK |\n| 中文对齐 | 完成 |\n\n"
-                         "````markdown\n```python\nprint(\"nested fence ok\")\n```\n````\n\n"
-                         "See [Example](https://example.com) and inline math $x + 1$ with price \\$100."))
-                   (t
-                    (str "[FakeLLM:" provider "/" model " step=" step "] Echo: " prompt))))
-           (thinking (if (or (= provider "deepseek")
-                             (= provider "anthropic")
-                             (= provider "gemini")
-                             (present? (get req :reasoning_effort))
-                             (present? (get req :thinking_budget)))
-                         (str "Analyzing step " step " on " provider " (" model ").")
-                       "")))
-      (normalize-plan
-        (js-object
-          :source "virtual"
-          :text text
-          :thinking thinking
-          :signature (if (> (js-length thinking) 0) (str "sig_virtual_" step) "")
-          :chunk_size 16
-          :chunk_delay_ms (or (get store :default_chunk_delay_ms) 0)
-          :ttft_delay_ms (or (get store :default_latency_ms) 0))
-        "virtual")))
+  (defun virtual-respond (store req &rest __opt)
+    (let ((bridge (if (undefined? (aref __opt 0)) nil (aref __opt 0))))
+      (respond-virtual store req bridge)))
+
+  (defun should-fallback-virtual? (bridge plan)
+    (and (present? bridge)
+         (= (get bridge :fallback) "virtual")
+         (present? plan)
+         (present? (get plan :fault))
+         (>= (get (get plan :fault) :status) 500)))
+
+  (defun attach-bridge (plan bridge)
+    (when (and (present? plan) (present? bridge))
+      (put plan :bridge bridge))
+    plan)
 
   (defasync resolve-response (store req)
     (let* ((expected (as-string (get store :expected_api_key) ""))
@@ -214,13 +196,25 @@
                  (let ((ruled (match-rule store req)))
                    (if (present? ruled)
                        ruled
-                     (let ((mode (str-lower (as-string (get store :mode) "virtual"))))
+                     (let* ((target (resolve-bridge-target store req))
+                            (bridge (build-bridge-envelope store req target))
+                            (kind (get bridge :backend_kind)))
                        (cond
-                         ((or (= mode "mcp") (= mode "manual"))
-                          (await (hold-request store req (get store :hold_timeout_ms))))
-                         ((= mode "external")
-                          (await (run-external-driver store req)))
+                         ((or (= kind "mcp") (= kind "manual"))
+                          (let ((held (await (hold-request store req (get store :hold_timeout_ms) bridge))))
+                            (if (should-fallback-virtual? bridge held)
+                                (let ((fb (virtual-respond store req bridge)))
+                                  (put fb :source (str (get fb :source) ":fallback"))
+                                  (attach-bridge fb bridge))
+                              (attach-bridge held bridge))))
+                         ((= kind "external")
+                          (let ((ext (await (run-external-driver store req bridge))))
+                            (if (should-fallback-virtual? bridge ext)
+                                (let ((fb (virtual-respond store req bridge)))
+                                  (put fb :source (str (get fb :source) ":fallback"))
+                                  (attach-bridge fb bridge))
+                              (attach-bridge ext bridge))))
                          (t
-                          (virtual-respond store req))))))))))))))
+                          (attach-bridge (virtual-respond store req bridge) bridge))))))))))))))
 
-  (export resolve-response parse-external-output virtual-respond))
+  (export resolve-response parse-external-output virtual-respond build-external-payload))

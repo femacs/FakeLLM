@@ -1,7 +1,9 @@
 (module fakellm.main
   (import "node:fs/promises" readFile writeFile)
   (import "./util.eli" present? as-string str-lower str-starts-with? safe-json-parse)
-  (import "./store.eli" load-scenario-object)
+  (import "./store.eli" load-scenario-object register-backend add-route)
+  (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
+  (import "./bridge.eli" VALID_EFFORTS valid-effort?)
   (import "./server.eli" create-fakellm-server)
   (import "./mcp.eli" start-mcp-stdio)
 
@@ -21,6 +23,11 @@
       "  --host <addr>              Bind address (default: 127.0.0.1)\n"
       "  --port <num>               Bind port, 0 for ephemeral (default: 8787)\n"
       "  --mode <m>                 virtual | mcp | external (default: virtual; mcp for `mcp`)\n"
+      "  --preset <p>               smart | coder | reviewer | concise | echo | chaos (default: smart)\n"
+      "  --backend-tool <name>      Default bridge backend tool label (e.g. builtin, opencode, pi)\n"
+      "  --backend-model <id>       Default bridge backend model override\n"
+      "  --context-window <n>       Default bridge context window token budget\n"
+      "  --reasoning-effort <lvl>   inherit | none | low | medium | high\n"
       "  --scenario <file>          Load scenario JSON file on startup\n"
       "  --api-key <key>            Require matching API key (returns authentic 401 otherwise)\n"
       "  --driver-cmd <cmd>         User-supplied command speaking open JSON stdin->stdout contract\n"
@@ -142,6 +149,11 @@
                    :host "127.0.0.1"
                    :port 8787
                    :mode nil
+                   :preset "smart"
+                   :backend_tool nil
+                   :backend_model nil
+                   :context_window 0
+                   :reasoning_effort "inherit"
                    :scenario nil
                    :expected_api_key nil
                    :driver_cmd nil
@@ -183,6 +195,21 @@
                (unless (or (= m "virtual") (= m "mcp") (= m "external"))
                  (throw (cli-error (str "Invalid --mode value (expected virtual|mcp|external): " next))))
                (put opts :mode m)
+               (setq i (1+ i))))
+            ((= arg "--preset")
+             (let ((pr (str-lower (require-flag-val "--preset" next))))
+               (unless (valid-preset? pr)
+                 (throw (cli-error (str "Invalid --preset value (expected smart|coder|reviewer|concise|echo|chaos): " next))))
+               (put opts :preset (normalize-preset pr))
+               (setq i (1+ i))))
+            ((= arg "--backend-tool") (put opts :backend_tool (require-flag-val "--backend-tool" next)) (setq i (1+ i)))
+            ((= arg "--backend-model") (put opts :backend_model (require-flag-val "--backend-model" next)) (setq i (1+ i)))
+            ((= arg "--context-window") (put opts :context_window (parse-num-val "--context-window" next)) (setq i (1+ i)))
+            ((= arg "--reasoning-effort")
+             (let ((eff (str-lower (require-flag-val "--reasoning-effort" next))))
+               (unless (valid-effort? eff)
+                 (throw (cli-error (str "Invalid --reasoning-effort value (expected inherit|none|low|medium|high): " next))))
+               (put opts :reasoning_effort eff)
                (setq i (1+ i))))
             ((= arg "--scenario") (put opts :scenario (require-flag-val "--scenario" next)) (setq i (1+ i)))
             ((= arg "--api-key") (put opts :expected_api_key (require-flag-val "--api-key" next)) (setq i (1+ i)))
@@ -273,9 +300,27 @@
         (let* ((exp-r (await (globalThis.fetch (str base "/__fake/export?format=queue"))))
                (exp-j (await (js-call exp-r :json))))
           (funcall assert-ok "GET /__fake/export" (and (= (get exp-r :status) 200) (Array/isArray (get exp-j :queue)) (> (js-length (get exp-j :queue)) 0))))
+        (let* ((calc-r (await (funcall post-j "/v1/chat/completions"
+                               (js-object :model "gpt-4.1" :stream false
+                                 :messages (js-array (js-object :role "user" :content "calculate 24 * 17"))))))
+               (calc-j (await (js-call calc-r :json))))
+          (funcall assert-ok "Zero-AI smart math"
+            (and (= (get calc-r :status) 200)
+                 (js-call (as-string (get (get (aref (get calc-j :choices) 0) :message) :content) "") :includes "408"))))
+        (let* ((be-r (await (funcall post-j "/__fake/backends"
+                             (js-object :id "smoke-coder" :kind "virtual" :tool "builtin" :preset "coder"))))
+               (rt-r (await (funcall post-j "/__fake/routes"
+                             (js-object :id "smoke-rt" :match (js-object :model "smoke-coder-model") :backend "smoke-coder"))))
+               (br-r (await (funcall post-j "/v1/chat/completions"
+                             (js-object :model "smoke-coder-model" :stream false
+                               :messages (js-array (js-object :role "user" :content "write a python function"))))))
+               (br-j (await (js-call br-r :json))))
+          (funcall assert-ok "Two-ended bridge route"
+            (and (= (get be-r :status) 200) (= (get rt-r :status) 200) (= (get br-r :status) 200)
+                 (js-call (as-string (get (get (aref (get br-j :choices) 0) :message) :content) "") :includes "python"))))
         (let* ((mcp (await (funcall post-j "/mcp" (js-object :jsonrpc "2.0" :id 1 :method "tools/list"))))
                (mcpj (await (js-call mcp :json))))
-          (funcall assert-ok "MCP /mcp tools/list" (and (= (get mcp :status) 200) (= (js-length (get (get mcpj :result) :tools)) 15))))
+          (funcall assert-ok "MCP /mcp tools/list" (and (= (get mcp :status) 200) (= (js-length (get (get mcpj :result) :tools)) 20))))
         (js-call (get globalThis.process :stdout) :write
           (str "FakeLLM smoke passed: " (js-length checks) "/" (js-length checks) " checks OK\n"))
         checks
@@ -308,6 +353,27 @@
          (let* ((app (create-fakellm-server opts))
                 (store (get app :store))
                 (scenario-path (get opts :scenario)))
+           (when (or (present? (get opts :backend_tool))
+                     (present? (get opts :backend_model))
+                     (> (get opts :context_window) 0)
+                     (not (= (get opts :reasoning_effort) "inherit")))
+             (let ((cli-kind (if (or (= (get opts :mode) "mcp") (= (get opts :mode) "external"))
+                                 (get opts :mode)
+                               "virtual")))
+               (register-backend store
+                 (js-object
+                   :id "cli-default"
+                   :kind cli-kind
+                   :tool (or (get opts :backend_tool) cli-kind)
+                   :has_model (present? (get opts :backend_model))
+                   :model (or (get opts :backend_model) "")
+                   :context_window (get opts :context_window)
+                   :context_strategy (if (> (get opts :context_window) 0) "sliding_window" "full")
+                   :reasoning_effort (get opts :reasoning_effort)
+                   :preset (get opts :preset)
+                   :driver_cmd (get opts :driver_cmd)
+                   :driver_url (get opts :driver_url)))
+               (add-route store (js-object :id "cli-route" :match (js-object) :backend "cli-default"))))
            (when (present? scenario-path)
              (let* ((content (await (readFile scenario-path "utf8")))
                     (obj (safe-json-parse content nil)))

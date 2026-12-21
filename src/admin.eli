@@ -4,7 +4,10 @@
   (import "./store.eli" status-snapshot list-requests get-request list-pending
           wait-pending resolve-pending enqueue-item clear-queue add-rule
           clear-rules set-global-fault register-driver list-drivers
-          unregister-driver load-scenario-object export-scenario reset-store)
+          unregister-driver register-backend list-backends unregister-backend
+          add-route list-routes clear-routes set-preset
+          load-scenario-object export-scenario reset-store)
+  (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
 
   (defconst DASHBOARD_HTML
     (str
@@ -16,10 +19,12 @@
       "h1{margin:0 0 6px;font-size:22px;color:#38bdf8} h3{margin:0 0 10px;font-size:14px;color:#f1f5f9}"
       ".sub{color:#94a3b8;margin-bottom:16px;font-size:13px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}"
       ".grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}"
-      "@media(max-width:900px){.grid{grid-template-columns:1fr}}"
+      "@media(max-width:960px){.grid{grid-template-columns:1fr}}"
       ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:16px}"
       ".pending-card{background:#0f172a;border:1px solid #334155;border-radius:8px;padding:10px;margin-bottom:10px}"
+      ".bridge-box{background:#0c1a2e;border:1px solid #1d4ed8;border-radius:6px;padding:6px 8px;margin:6px 0;font-size:11px;color:#93c5fd}"
       ".meta{color:#94a3b8;font-size:11px;margin:4px 0 6px;word-break:break-word}"
+      ".row{display:grid;grid-template-columns:1fr 1fr;gap:6px}"
       "button,a.btn{display:inline-block;background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:5px 10px;cursor:pointer;margin:2px;font-size:12px;text-decoration:none}"
       "button:hover,a.btn:hover{background:#475569} .danger{background:#7f1d1d;border-color:#991b1b} .ok{background:#14532d;border-color:#166534}"
       ".active-mode{background:#0369a1;border-color:#38bdf8}"
@@ -27,6 +32,7 @@
       "table{width:100%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:6px;border-bottom:1px solid #334155;vertical-align:top}"
       "tbody tr{cursor:pointer} tbody tr:hover{background:#273549}"
       ".badge{display:inline-block;padding:2px 6px;border-radius:4px;background:#0369a1;font-size:11px}"
+      ".badge-teal{background:#0f766e}"
       "pre.inspector{background:#020617;border:1px solid #334155;border-radius:8px;padding:12px;max-height:320px;overflow:auto;font-size:11px;white-space:pre-wrap;word-break:break-word;margin:0}"
       ".hint{color:#64748b;font-size:11px}"
       "</style></head><body>"
@@ -37,12 +43,19 @@
       "<a class=\"btn\" href=\"/__fake/export?format=rules&amp;download=1\">Export Scenario (Rules)</a>"
       "</div>"
       "<div class=\"grid\">"
-      "<div class=\"card\"><h3>Mode &amp; Fault Injection</h3>"
+      "<div class=\"card\"><h3>Mode, Preset &amp; Fault Injection</h3>"
       "<div>Mode: "
       "<button id=\"mode-virtual\" onclick=\"setMode('virtual')\">virtual</button>"
       "<button id=\"mode-mcp\" onclick=\"setMode('mcp')\">mcp</button>"
       "<button id=\"mode-external\" onclick=\"setMode('external')\">external</button>"
       "<button class=\"danger\" onclick=\"resetAll()\">Reset Store</button></div>"
+      "<div style=\"margin-top:8px\">Preset (zero-AI): "
+      "<button id=\"preset-smart\" onclick=\"setPreset('smart')\">smart</button>"
+      "<button id=\"preset-coder\" onclick=\"setPreset('coder')\">coder</button>"
+      "<button id=\"preset-reviewer\" onclick=\"setPreset('reviewer')\">reviewer</button>"
+      "<button id=\"preset-concise\" onclick=\"setPreset('concise')\">concise</button>"
+      "<button id=\"preset-echo\" onclick=\"setPreset('echo')\">echo</button>"
+      "<button id=\"preset-chaos\" onclick=\"setPreset('chaos')\">chaos</button></div>"
       "<div style=\"margin-top:10px\">Quick Fault: "
       "<button class=\"danger\" onclick=\"setFault({status:401,message:'Invalid API key'})\">401</button>"
       "<button class=\"danger\" onclick=\"setFault({status:429,fail_times:2,message:'Rate limited'})\">429 x2</button>"
@@ -60,8 +73,29 @@
       "<div class=\"card\"><h3>Pending Held Requests (MCP / Manual)</h3><div id=\"pending\"><span class=\"hint\">None</span></div>"
       "<h3 style=\"margin-top:14px\">Connected Tool Driver Peers</h3><div id=\"drivers\"><span class=\"hint\">None</span></div></div>"
       "</div>"
+      "<div class=\"grid\">"
+      "<div class=\"card\"><h3>Bridge Backends &amp; Routes</h3>"
+      "<div id=\"backends\"><span class=\"hint\">None</span></div>"
+      "<div id=\"routes\" style=\"margin-top:8px\"><span class=\"hint\">No routes</span></div></div>"
+      "<div class=\"card\"><h3>Register Backend Profile</h3>"
+      "<div class=\"row\">"
+      "<input id=\"be-id\" placeholder=\"Backend ID (e.g. ds-mcp)\">"
+      "<select id=\"be-kind\"><option value=\"virtual\">virtual</option><option value=\"mcp\">mcp</option><option value=\"external\">external</option></select>"
+      "</div><div class=\"row\">"
+      "<input id=\"be-tool\" placeholder=\"Tool (e.g. opencode, builtin)\">"
+      "<input id=\"be-model\" placeholder=\"Model override (optional)\">"
+      "</div><div class=\"row\">"
+      "<input id=\"be-cw\" type=\"number\" placeholder=\"Context window (0=unlimited)\">"
+      "<select id=\"be-effort\"><option value=\"inherit\">effort: inherit</option><option value=\"none\">none</option><option value=\"low\">low</option><option value=\"medium\">medium</option><option value=\"high\">high</option></select>"
+      "</div><div class=\"row\">"
+      "<select id=\"be-strat\"><option value=\"full\">strategy: full</option><option value=\"sliding_window\">sliding_window</option><option value=\"head_tail\">head_tail</option></select>"
+      "<select id=\"be-fallback\"><option value=\"none\">fallback: none</option><option value=\"virtual\">fallback: virtual</option></select>"
+      "</div>"
+      "<button class=\"ok\" onclick=\"registerBackend()\">Save Backend</button>"
+      "<span id=\"be-msg\" class=\"hint\"></span></div>"
+      "</div>"
       "<div class=\"card\"><h3>Recent Requests <span class=\"badge\">X-FakeLLM-Simulated: true</span> <span class=\"hint\">(click a row to inspect)</span></h3>"
-      "<table><thead><tr><th>Time</th><th>Provider</th><th>Model</th><th>Status</th><th>Source</th><th>Prompt / Preview</th></tr></thead><tbody id=\"reqs\"></tbody></table></div>"
+      "<table><thead><tr><th>Time</th><th>Frontend</th><th>Bridge</th><th>Status</th><th>Source</th><th>Prompt / Preview</th></tr></thead><tbody id=\"reqs\"></tbody></table></div>"
       "<div class=\"card\" id=\"inspector-card\" style=\"display:none\">"
       "<div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:8px\">"
       "<h3 id=\"inspector-title\" style=\"margin:0\">Request Inspector</h3>"
@@ -73,14 +107,17 @@
       "async function api(p,o){const r=await fetch(p,o);return r.json();}"
       "function togglePause(){paused=!paused;document.getElementById('pause-btn').textContent=paused?'Resume Refresh':'Pause Refresh';if(!paused)refresh();}"
       "async function setMode(m){await api('/__fake/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:m})});refresh();}"
+      "async function setPreset(p){await api('/__fake/preset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:p})});refresh();}"
       "async function setFault(f){await api('/__fake/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(f)});refresh();}"
       "async function clearFault(){await api('/__fake/fault',{method:'DELETE'});refresh();}"
       "async function resetAll(){pendingCache.clear();document.getElementById('pending').innerHTML='<span class=\"hint\">None</span>';await api('/__fake/reset',{method:'POST'});refresh();}"
       "async function enqueueQuick(){const t=document.getElementById('q-text').value;const th=document.getElementById('q-think').value;const msg=document.getElementById('q-msg');const body={text:t};if(th)body.thinking=th;const res=await api('/__fake/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});document.getElementById('q-text').value='';document.getElementById('q-think').value='';msg.textContent='Queued (len='+res.queue_length+')';refresh();}"
+      "async function registerBackend(){const id=document.getElementById('be-id').value.trim();if(!id){document.getElementById('be-msg').textContent='ID required';return;}const spec={id,kind:document.getElementById('be-kind').value,tool:document.getElementById('be-tool').value.trim()||'generic',model:document.getElementById('be-model').value.trim(),context_window:Number(document.getElementById('be-cw').value||0),reasoning_effort:document.getElementById('be-effort').value,context_strategy:document.getElementById('be-strat').value,fallback:document.getElementById('be-fallback').value};await api('/__fake/backends',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(spec)});document.getElementById('be-msg').textContent='Saved '+id;refresh();}"
       "async function reply(id){const txt=(document.getElementById('r-'+id)||{}).value||'';const th=(document.getElementById('t-'+id)||{}).value||'';const tcRaw=((document.getElementById('c-'+id)||{}).value||'').trim();const payload={text:txt};if(th)payload.thinking=th;if(tcRaw){try{payload.tool_calls=JSON.parse(tcRaw);}catch(e){alert('Invalid tool_calls JSON: '+e.message);return;}}await api('/__fake/pending/'+encodeURIComponent(id)+'/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});refresh();}"
       "async function replyFault(id,f){await api('/__fake/pending/'+encodeURIComponent(id)+'/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fault:f})});refresh();}"
       "async function inspectReq(id){const data=await api('/__fake/requests/'+encodeURIComponent(id));document.getElementById('inspector-card').style.display='block';document.getElementById('inspector-title').textContent='Request '+id;document.getElementById('inspector-body').textContent=JSON.stringify(data,null,2);}"
       "function closeInspector(){document.getElementById('inspector-card').style.display='none';}"
+      "function fmtBridge(b){if(!b)return '';const ctx=b.context?(' ctx='+b.context.forwarded_messages+'/'+b.context.original_messages+(b.context.trimmed?' trimmed':'')):'';return 'backend='+b.backend_id+' ('+b.tool+') model='+(b.effective_model||'-')+' effort='+(b.effective_reasoning_effort||'-')+ctx;}"
       "function syncPending(pend){"
       "const wrap=document.getElementById('pending');"
       "const liveIds=new Set(pend.map(p=>p.id));"
@@ -94,8 +131,9 @@
       "const prompt=esc((p.request&&p.request.last_user_text)||'');"
       "const tcount=(p.request&&p.request.tool_count)||0;"
       "const safeId=esc(p.id);"
+      "const binfo=p.bridge?'<div class=\"bridge-box\">'+esc(fmtBridge(p.bridge))+'</div>':'';"
       "div.innerHTML='<b>'+safeId+'</b> <span class=\"badge\">'+esc(p.request.provider)+'/'+esc(p.request.model)+'</span> <span class=\"hint\">tools='+tcount+'</span>'"
-      "+(prompt?'<div class=\"meta\">'+prompt+'</div>':'')"
+      "+binfo+(prompt?'<div class=\"meta\">'+prompt+'</div>':'')"
       "+'<textarea id=\"r-'+safeId+'\" rows=\"2\" placeholder=\"Reply text...\"></textarea>'"
       "+'<input id=\"t-'+safeId+'\" placeholder=\"Optional thinking...\">'"
       "+'<textarea id=\"c-'+safeId+'\" rows=\"1\" placeholder=\"Optional tool_calls JSON array...\"></textarea>'"
@@ -113,14 +151,19 @@
       "if(paused)return;"
       "try{"
       "const st=await api('/__fake/health');"
-      "document.getElementById('status').textContent='mode='+st.mode+' | requests='+st.requests_count+' | pending='+st.pending_count+' | queue='+st.queue_length+' | rules='+st.rules_count+' | fault='+(st.global_fault?JSON.stringify(st.global_fault.fault):'none');"
+      "document.getElementById('status').textContent='mode='+st.mode+' | preset='+(st.preset||'smart')+' | reqs='+st.requests_count+' | pending='+st.pending_count+' | backends='+(st.backends_count||1)+' | routes='+(st.routes_count||0)+' | fault='+(st.global_fault?JSON.stringify(st.global_fault.fault):'none');"
       "['virtual','mcp','external'].forEach(m=>{const b=document.getElementById('mode-'+m);if(b)b.className=st.mode===m?'active-mode':'';});"
+      "['smart','coder','reviewer','concise','echo','chaos'].forEach(p=>{const b=document.getElementById('preset-'+p);if(b)b.className=(st.preset||'smart')===p?'active-mode':'';});"
       "const pend=await api('/__fake/pending');syncPending(pend);"
       "const drvs=st.drivers||[];"
       "document.getElementById('drivers').innerHTML=drvs.length?drvs.map(d=>'<div><span class=\"badge\">'+esc(d.tool)+'</span> '+esc(d.transport)+' model='+(d.has_model?'yes':'none')+' <span class=\"hint\">'+esc(d.notes||'')+'</span></div>').join(''):'<span class=\"hint\">None</span>';"
+      "const bes=st.backends||[];"
+      "document.getElementById('backends').innerHTML=bes.length?bes.map(b=>'<div><span class=\"badge badge-teal\">'+esc(b.id)+'</span> '+esc(b.kind)+'/'+esc(b.tool)+' model='+esc(b.model||'inherit')+' effort='+esc(b.reasoning_effort||'inherit')+' cw='+(b.context_window||0)+'</div>').join(''):'<span class=\"hint\">None</span>';"
+      "const rts=st.routes||[];"
+      "document.getElementById('routes').innerHTML=rts.length?rts.map(r=>'<div class=\"meta\">route <b>'+esc(r.id)+'</b>: '+esc(JSON.stringify(r.match))+' → '+esc(r.backend)+'</div>').join(''):'<span class=\"hint\">No routes</span>';"
       "const reqs=await api('/__fake/requests?limit=30');"
       "const tbody=document.getElementById('reqs');tbody.innerHTML='';"
-      "reqs.slice().reverse().forEach(r=>{const tr=document.createElement('tr');tr.onclick=()=>inspectReq(r.id);tr.innerHTML='<td>'+esc((r.recorded_at||'').slice(11,19))+'</td><td><span class=\"badge\">'+esc(r.summary.provider)+'</span></td><td>'+esc(r.summary.model)+'</td><td>'+r.status+'</td><td>'+esc(r.source)+'</td><td>'+esc((r.summary.last_user_text||'').slice(0,80))+'</td>';tbody.appendChild(tr);});"
+      "reqs.slice().reverse().forEach(r=>{const tr=document.createElement('tr');tr.onclick=()=>inspectReq(r.id);const br=r.bridge?(r.bridge.backend_id+'/'+r.bridge.effective_model):'-';tr.innerHTML='<td>'+esc((r.recorded_at||'').slice(11,19))+'</td><td><span class=\"badge\">'+esc(r.summary.provider)+'</span> '+esc(r.summary.model)+'</td><td>'+esc(br)+'</td><td>'+r.status+'</td><td>'+esc(r.source)+'</td><td>'+esc((r.summary.last_user_text||'').slice(0,70))+'</td>';tbody.appendChild(tr);});"
       "}catch(e){document.getElementById('status').textContent='Disconnected: '+e.message;}"
       "}"
       "refresh();setInterval(refresh,1500);"
@@ -152,13 +195,13 @@
              (write-json res 404 (js-object :error "request not found" :id id))))
          t)
         ((and (= pathname "/__fake/pending") (= method "get"))
-         (write-json res 200 (list-pending store))
+         (write-json res 200 (list-pending store (js-call query :get "backend_id")))
          t)
         ((and (= pathname "/__fake/pending/wait") (= method "post"))
          (let* ((raw (await (read-body req)))
                 (body (or (safe-json-parse raw nil) (js-object)))
                 (timeout (if (= (value-type (get body :timeout_ms)) "number") (get body :timeout_ms) 30000))
-                (item (await (wait-pending store timeout))))
+                (item (await (wait-pending store timeout (get body :backend_id)))))
            (write-json res 200 (if (present? item) item (js-object :timeout t :pending nil))))
          t)
         ((and (str-starts-with? pathname "/__fake/pending/") (js-call pathname :endsWith "/respond") (= method "post"))
@@ -201,6 +244,51 @@
            (t
             (write-json res 200 (get store :rules))))
          t)
+        ((= pathname "/__fake/backends")
+         (cond
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (safe-json-parse raw nil)))
+              (if (not (present? body))
+                  (write-json res 400 (js-object :error "invalid JSON body"))
+                (write-json res 200 (register-backend store body)))))
+           (t
+            (write-json res 200 (list-backends store))))
+         t)
+        ((and (str-starts-with? pathname "/__fake/backends/") (= method "delete"))
+         (let ((id (js-call pathname :slice 17)))
+           (if (unregister-backend store id)
+               (write-json res 200 (js-object :ok t :id id))
+             (write-json res 404 (js-object :error "backend not found or protected" :id id))))
+         t)
+        ((= pathname "/__fake/routes")
+         (cond
+           ((= method "delete")
+            (clear-routes store)
+            (write-json res 200 (js-object :ok t :routes_count 0)))
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (safe-json-parse raw nil)))
+              (if (not (present? body))
+                  (write-json res 400 (js-object :error "invalid JSON body"))
+                (write-json res 200 (add-route store body)))))
+           (t
+            (write-json res 200 (list-routes store))))
+         t)
+        ((= pathname "/__fake/preset")
+         (cond
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (or (safe-json-parse raw nil) (js-object)))
+                   (p (as-string (get body :preset) "")))
+              (if (not (valid-preset? p))
+                  (write-json res 400 (js-object :error "invalid preset" :valid VALID_PRESETS))
+                (progn
+                  (set-preset store (normalize-preset p))
+                  (write-json res 200 (status-snapshot store))))))
+           (t
+            (write-json res 200 (js-object :preset (get store :preset) :valid VALID_PRESETS))))
+         t)
         ((= pathname "/__fake/fault")
          (cond
            ((= method "delete")
@@ -233,6 +321,8 @@
                 (body (or (safe-json-parse raw nil) (js-object))))
            (when (present? (get body :mode))
              (put store :mode (str-lower (as-string (get body :mode)))))
+           (when (present? (get body :preset))
+             (set-preset store (normalize-preset (get body :preset))))
            (when (not (undefined? (get body :driver_cmd)))
              (put store :driver_cmd (if (present? (get body :driver_cmd)) (as-string (get body :driver_cmd)) nil)))
            (when (not (undefined? (get body :driver_url)))
