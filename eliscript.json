@@ -1,6 +1,6 @@
 {
   "sourceRoot": "src",
-  "entries": ["main.eli"],
+  "entries": ["main.eli", "controller/darwin-main.eli"],
   "outDir": "dist",
   "portableEntries": [],
   "cache": true

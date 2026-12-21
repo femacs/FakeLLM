@@ -1,0 +1,416 @@
+(module fakellm.service.darwin
+  (import "node:child_process" spawn)
+  (import "node:fs/promises" mkdir readFile writeFile copyFile chmod lstat realpath rename rm symlink readlink)
+  (import "node:path" resolve join dirname)
+  (import "node:os" homedir)
+  (import "node:crypto" randomBytes)
+  (import "../util.eli" truthy? present? as-string str-trim safe-json-parse sleep-ms)
+  (import "../config.eli" default-config-path ensure-default-config read-config-file)
+
+  (defconst SERVICE_LABEL "dev.femacs.fakellm.service")
+  (defconst MENUBAR_LABEL "dev.femacs.fakellm.menubar")
+  (defconst APP_NAME "FakeLLM Control.app")
+
+  (defun xml-escape (value)
+    (js-call
+      (js-call
+        (js-call
+          (js-call (as-string value "") :replaceAll "&" "&amp;")
+          :replaceAll "<" "&lt;")
+        :replaceAll ">" "&gt;")
+      :replaceAll "\"" "&quot;"))
+
+  (defun plist-wrap (body)
+    (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+         "<plist version=\"1.0\">\n<dict>\n" body "</dict>\n</plist>\n"))
+
+  (defun current-uid ()
+    (js-call globalThis.process :getuid))
+
+  (defun service-plist-path ()
+    (join (homedir) "Library" "LaunchAgents" (str SERVICE_LABEL ".plist")))
+
+  (defun menubar-plist-path ()
+    (join (homedir) "Library" "LaunchAgents" (str MENUBAR_LABEL ".plist")))
+
+  (defun logs-dir ()
+    (join (homedir) "Library" "Logs" "FakeLLM"))
+
+  (defun run-command (cmd args &rest __opt)
+    (let ((timeout-ms (if (and (present? (aref __opt 0)) (= (value-type (aref __opt 0)) "number"))
+                          (aref __opt 0)
+                        15000)))
+      (new globalThis.Promise
+        (lambda (resolve)
+          (let* ((child (spawn cmd args (js-object :stdio (js-array "ignore" "pipe" "pipe"))))
+                 (out (js-array))
+                 (err (js-array))
+                 (done false)
+                 (timer (globalThis.setTimeout
+                          (lambda ()
+                            (unless done
+                              (setq done t)
+                              (try (js-call child :kill "SIGTERM") (catch _e nil))
+                              (funcall resolve (js-object :code -1 :stdout "" :stderr "command timed out"))))
+                          timeout-ms)))
+            (js-call (get child :stdout) :on "data" (lambda (c) (js-call out :push c)))
+            (js-call (get child :stderr) :on "data" (lambda (c) (js-call err :push c)))
+            (js-call child :on "error"
+              (lambda (e)
+                (unless done
+                  (setq done t)
+                  (globalThis.clearTimeout timer)
+                  (funcall resolve (js-object :code -1 :stdout "" :stderr (as-string (get e :message) "spawn error"))))))
+            (js-call child :on "close"
+              (lambda (code)
+                (unless done
+                  (setq done t)
+                  (globalThis.clearTimeout timer)
+                  (funcall resolve
+                    (js-object
+                      :code (if (= (value-type code) "number") code -1)
+                      :stdout (js-call (Buffer/concat out) :toString "utf8")
+                      :stderr (js-call (Buffer/concat err) :toString "utf8")))))))))))
+
+  (defun parse-launchctl-status (result)
+    (let ((stdout (as-string (get result :stdout) ""))
+          (stderr (as-string (get result :stderr) ""))
+          (code (get result :code)))
+      (if (= code 0)
+          (let ((m (js-call stdout :match (new globalThis.RegExp "(?:^|\\n)\\s*pid = ([0-9]+)"))))
+            (js-object
+              :known t
+              :loaded t
+              :running (present? m)
+              :pid (if (present? m) (globalThis.Number (aref m 1)) nil)))
+        (if (or (= code 3) (= code 113) (js-call stderr :includes "Could not find service"))
+            (js-object :known t :loaded false :running false :pid nil)
+          (js-object :known false :loaded false :running false :pid nil)))))
+
+  (defasync probe-http-health (host port &rest __opt)
+    (let* ((timeout-ms (if (and (present? (aref __opt 0)) (= (value-type (aref __opt 0)) "number"))
+                           (aref __opt 0)
+                         1500))
+           (url (str "http://" host ":" port "/__fake/health"))
+           (controller (new globalThis.AbortController))
+           (timer (globalThis.setTimeout (lambda () (js-call controller :abort)) timeout-ms)))
+      (try
+        (let* ((resp (await (globalThis.fetch url (js-object :signal (get controller :signal)))))
+               (data (await (js-call resp :json))))
+          (if (and (truthy? (get resp :ok)) (present? data) (truthy? (get data :ok)))
+              (js-object :ok t :data data)
+            (js-object :ok false :error (str "HTTP " (get resp :status)))))
+        (catch err
+          (js-object :ok false :error (as-string (or (get err :message) (str err)) "unreachable")))
+        (finally
+          (globalThis.clearTimeout timer)))))
+
+  (defasync read-host-port (config-path)
+    (try
+      (let ((cfg (await (read-config-file config-path))))
+        (js-object
+          :host (as-string (get cfg :host) "127.0.0.1")
+          :port (if (= (value-type (get cfg :port)) "number") (get cfg :port) 8787)
+          :config cfg))
+      (catch _e
+        (js-object :host "127.0.0.1" :port 8787 :config nil))))
+
+  (defasync inspect-service-plist ()
+    (try
+      (let ((info (await (lstat (service-plist-path)))))
+        (and (js-call info :isFile) (not (js-call info :isSymbolicLink))))
+      (catch _e false)))
+
+  (defasync darwin-service-status (config-path)
+    (let* ((installed (await (inspect-service-plist)))
+           (hp (await (read-host-port config-path)))
+           (target (str "gui/" (current-uid) "/" SERVICE_LABEL))
+           (lc-res (await (run-command "launchctl" (js-array "print" target) 10000)))
+           (launch (parse-launchctl-status lc-res))
+           (health (await (probe-http-health (get hp :host) (get hp :port) 1500))))
+      (js-object
+        :installed installed
+        :label SERVICE_LABEL
+        :plist_path (service-plist-path)
+        :config_path config-path
+        :host (get hp :host)
+        :port (get hp :port)
+        :base_url (str "http://" (get hp :host) ":" (get hp :port))
+        :launch launch
+        :health health
+        :config (get hp :config))))
+
+  (defasync darwin-service-start ()
+    (let* ((domain (str "gui/" (current-uid)))
+           (target (str domain "/" SERVICE_LABEL))
+           (plist (service-plist-path)))
+      (unless (await (inspect-service-plist))
+        (throw (new globalThis.Error (str "FakeLLM service plist not installed: " plist))))
+      (await (run-command "launchctl" (js-array "enable" target)))
+      (let ((lc (parse-launchctl-status (await (run-command "launchctl" (js-array "print" target))))))
+        (let ((res (if (truthy? (get lc :loaded))
+                       (await (run-command "launchctl" (js-array "kickstart" "-k" target)))
+                     (await (run-command "launchctl" (js-array "bootstrap" domain plist))))))
+          (unless (= (get res :code) 0)
+            (throw (new globalThis.Error (str "launchctl start failed: " (str-trim (get res :stderr))))))
+          t))))
+
+  (defasync darwin-service-stop ()
+    (let ((target (str "gui/" (current-uid) "/" SERVICE_LABEL)))
+      (await (run-command "launchctl" (js-array "disable" target)))
+      (await (run-command "launchctl" (js-array "bootout" target)))
+      t))
+
+  (defasync darwin-service-restart ()
+    (let* ((domain (str "gui/" (current-uid)))
+           (target (str domain "/" SERVICE_LABEL))
+           (plist (service-plist-path)))
+      (await (run-command "launchctl" (js-array "enable" target)))
+      (let ((lc (parse-launchctl-status (await (run-command "launchctl" (js-array "print" target))))))
+        (let ((res (if (truthy? (get lc :loaded))
+                       (await (run-command "launchctl" (js-array "kickstart" "-k" target)))
+                     (await (run-command "launchctl" (js-array "bootstrap" domain plist))))))
+          (unless (= (get res :code) 0)
+            (throw (new globalThis.Error (str "launchctl restart failed: " (str-trim (get res :stderr))))))
+          t))))
+
+  (defasync resolve-runtime-executable ()
+    (let ((exec-path (get globalThis.process :execPath)))
+      (if (and (present? exec-path) (> (js-length exec-path) 0))
+          (await (realpath exec-path))
+        "bun")))
+
+  (defasync ensure-cli-symlink (project-dir)
+    (let* ((bin-dir (join (homedir) ".local" "bin"))
+           (target (join bin-dir "fakellm"))
+           (source (resolve project-dir "bin" "fakellm")))
+      (await (mkdir bin-dir (js-object :recursive t)))
+      (let ((can-link t))
+        (try
+          (let ((info (await (lstat target))))
+            (if (js-call info :isSymbolicLink)
+                (let ((cur (await (readlink target))))
+                  (if (= (resolve (dirname target) cur) source)
+                      (setq can-link false)
+                    (await (rm target))))
+              (setq can-link false)))
+          (catch err
+            (unless (and (present? err) (= (get err :code) "ENOENT"))
+              (setq can-link false))))
+        (when can-link
+          (await (symlink source target))))
+      target))
+
+  (defasync wait-for-health (host port timeout-ms)
+    (let ((deadline (+ (js-call globalThis.Date :now) timeout-ms))
+          (last-health (js-object :ok false :error "starting")))
+      (while (< (js-call globalThis.Date :now) deadline)
+        (let ((h (await (probe-http-health host port 1000))))
+          (setq last-health h)
+          (when (truthy? (get h :ok))
+            (setq deadline 0)))
+        (when (> deadline 0)
+          (await (sleep-ms 250))))
+      last-health))
+
+  (defasync build-darwin-menubar (project-dir)
+    (let* ((swift-src (resolve project-dir "src" "host" "darwin" "menubar.swift"))
+           (out-dir (resolve project-dir "dist" "darwin"))
+           (out-bin (join out-dir "fakellm-menubar")))
+      (await (mkdir out-dir (js-object :recursive t)))
+      (let ((res (await (run-command "swiftc"
+                          (js-array "-O" "-framework" "AppKit" "-framework" "CoreServices"
+                            swift-src "-o" out-bin)
+                          60000))))
+        (unless (= (get res :code) 0)
+          (throw (new globalThis.Error (str "swiftc failed: " (str-trim (get res :stderr))))))
+        out-bin)))
+
+  (defasync pick-applications-dir ()
+    (let ((sys-apps "/Applications")
+          (user-apps (join (homedir) "Applications")))
+      (try
+        (let ((probe (join sys-apps (str ".fakellm-write-test-" (js-call (randomBytes 4) :toString "hex")))))
+          (await (writeFile probe ""))
+          (await (rm probe))
+          sys-apps)
+        (catch _e
+          (await (mkdir user-apps (js-object :recursive t)))
+          user-apps))))
+
+  (defasync install-darwin-menubar (project-dir config-path)
+    (let* ((bin-src (await (build-darwin-menubar project-dir)))
+           (ctrl-src (resolve project-dir "dist" "controller" "darwin-main.mjs"))
+           (runtime (await (resolve-runtime-executable)))
+           (apps-dir (await (pick-applications-dir)))
+           (dest-app (join apps-dir APP_NAME))
+           (stage-app (join apps-dir (str ".fakellm-control-" (js-call (randomBytes 6) :toString "hex") ".app")))
+           (log-dir (logs-dir))
+           (agent-plist (menubar-plist-path)))
+      (await (mkdir log-dir (js-object :recursive t)))
+      (await (mkdir (join stage-app "Contents" "MacOS") (js-object :recursive t)))
+      (await (mkdir (join stage-app "Contents" "Resources") (js-object :recursive t)))
+      (await (copyFile bin-src (join stage-app "Contents" "MacOS" "fakellm-menubar")))
+      (await (chmod (join stage-app "Contents" "MacOS" "fakellm-menubar") 493))
+      (let* ((bundled-ctrl (join stage-app "Contents" "Resources" "darwin-main.mjs"))
+             (bundle-res (await (run-command runtime
+                                  (js-array "build" "--target=bun" ctrl-src "--outfile" bundled-ctrl)
+                                  30000))))
+        (if (= (get bundle-res :code) 0)
+            nil
+          (await (copyFile ctrl-src bundled-ctrl))))
+      (await (writeFile (join stage-app "Contents" "Resources" "fakellm-menubar-owner")
+               (str MENUBAR_LABEL "\n") "utf8"))
+      (await (writeFile (join stage-app "Contents" "Info.plist")
+               (plist-wrap
+                 (str
+                   "  <key>CFBundleIdentifier</key><string>" MENUBAR_LABEL "</string>\n"
+                   "  <key>CFBundleName</key><string>FakeLLM Control</string>\n"
+                   "  <key>CFBundleDisplayName</key><string>FakeLLM Control</string>\n"
+                   "  <key>CFBundleVersion</key><string>0.1.0</string>\n"
+                   "  <key>CFBundleShortVersionString</key><string>0.1.0</string>\n"
+                   "  <key>NSPrincipalClass</key><string>NSApplication</string>\n"
+                   "  <key>CFBundleExecutable</key><string>fakellm-menubar</string>\n"
+                   "  <key>CFBundlePackageType</key><string>APPL</string>\n"
+                   "  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>\n"
+                   "  <key>LSUIElement</key><true/>\n"
+                   "  <key>NSHighResolutionCapable</key><true/>\n"
+                   "  <key>FakeLLMConfigPath</key><string>" (xml-escape (resolve config-path)) "</string>\n"
+                   "  <key>FakeLLMRuntimePath</key><string>" (xml-escape runtime) "</string>\n"
+                   "  <key>FakeLLMLogDir</key><string>" (xml-escape log-dir) "</string>\n"))))
+      (await (run-command "codesign"
+               (js-array "--force" "--sign" "-" "--identifier" MENUBAR_LABEL stage-app)))
+      ;; Quit previous owned menubar instance without touching the FakeLLM service
+      (await (run-command "launchctl" (js-array "bootout" (str "gui/" (current-uid) "/" MENUBAR_LABEL))))
+      (await (run-command (join stage-app "Contents" "MacOS" "fakellm-menubar") (js-array "--quit-existing")))
+      (let ((prev-app (str dest-app ".previous")))
+        (await (rm prev-app (js-object :recursive t :force t)))
+        (try
+          (let ((info (await (lstat dest-app))))
+            (when (js-call info :isDirectory)
+              (let ((owner (str-trim (await (readFile (join dest-app "Contents" "Resources" "fakellm-menubar-owner") "utf8")))))
+                (unless (= owner MENUBAR_LABEL)
+                  (throw (new globalThis.Error (str "Existing app is not owned by FakeLLM: " dest-app))))
+                (await (rename dest-app prev-app)))))
+          (catch err
+            (unless (and (present? err) (= (get err :code) "ENOENT"))
+              (throw err))))
+        (try
+          (await (rename stage-app dest-app))
+          (catch err
+            (try (await (rename prev-app dest-app)) (catch _e nil))
+            (throw err)))
+        (await (rm prev-app (js-object :recursive t :force t))))
+      (await (run-command (join dest-app "Contents" "MacOS" "fakellm-menubar") (js-array "--register-app")))
+      (await (mkdir (dirname agent-plist) (js-object :recursive t)))
+      (await (writeFile agent-plist
+               (plist-wrap
+                 (str
+                   "  <key>Label</key><string>" MENUBAR_LABEL "</string>\n"
+                   "  <key>ProgramArguments</key>\n  <array>\n"
+                   "    <string>" (xml-escape (join dest-app "Contents" "MacOS" "fakellm-menubar")) "</string>\n"
+                   "  </array>\n"
+                   "  <key>RunAtLoad</key><true/>\n"
+                   "  <key>KeepAlive</key><false/>\n"
+                   "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n"))
+               (js-object :encoding "utf8" :mode 384)))
+      (let ((started (await (run-command "launchctl" (js-array "bootstrap" (str "gui/" (current-uid)) agent-plist)))))
+        (unless (= (get started :code) 0)
+          (throw (new globalThis.Error (str "launchctl menubar bootstrap failed: " (str-trim (get started :stderr)))))))
+      (js-object :application dest-app :launch_agent agent-plist)))
+
+  (defasync uninstall-darwin-menubar ()
+    (let ((target (str "gui/" (current-uid) "/" MENUBAR_LABEL))
+          (agent-plist (menubar-plist-path))
+          (removed (js-array)))
+      (await (run-command "launchctl" (js-array "bootout" target)))
+      (await (rm agent-plist (js-object :force t)))
+      (let ((candidates (js-array (join "/Applications" APP_NAME) (join (homedir) "Applications" APP_NAME)))
+            (i 0))
+        (while (< i (js-length candidates))
+          (let ((app (aref candidates i)))
+            (try
+              (let ((owner (str-trim (await (readFile (join app "Contents" "Resources" "fakellm-menubar-owner") "utf8")))))
+                (when (= owner MENUBAR_LABEL)
+                  (await (run-command (join app "Contents" "MacOS" "fakellm-menubar") (js-array "--quit-existing")))
+                  (await (rm app (js-object :recursive t :force t)))
+                  (js-call removed :push app)))
+              (catch _e nil)))
+          (setq i (1+ i))))
+      (js-object :removed removed)))
+
+  (defasync darwin-service-install (project-dir config-path &rest __opt)
+    (let* ((opts (if (and (present? (aref __opt 0)) (= (value-type (aref __opt 0)) "object"))
+                     (aref __opt 0)
+                   (js-object)))
+           (with-menubar (truthy? (get opts :with_menubar)))
+           (cfg-abs (resolve config-path))
+           (cfg (await (ensure-default-config cfg-abs)))
+           (host (as-string (get cfg :host) "127.0.0.1"))
+           (port (if (= (value-type (get cfg :port)) "number") (get cfg :port) 8787))
+           (runtime (await (resolve-runtime-executable)))
+           (entry (resolve project-dir "dist" "main.mjs"))
+           (log-dir (logs-dir))
+           (plist-path (service-plist-path))
+           (path-env (str (join (homedir) ".local" "bin") ":/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")))
+      (await (mkdir log-dir (js-object :recursive t)))
+      (await (mkdir (dirname plist-path) (js-object :recursive t)))
+      (let ((cli-link (await (ensure-cli-symlink project-dir))))
+        (await (writeFile plist-path
+                 (plist-wrap
+                   (str
+                     "  <key>Label</key><string>" SERVICE_LABEL "</string>\n"
+                     "  <key>ProgramArguments</key>\n  <array>\n"
+                     "    <string>" (xml-escape runtime) "</string>\n"
+                     "    <string>" (xml-escape entry) "</string>\n"
+                     "    <string>serve</string>\n"
+                     "    <string>--config</string>\n"
+                     "    <string>" (xml-escape cfg-abs) "</string>\n"
+                     "    <string>--host</string>\n"
+                     "    <string>" (xml-escape host) "</string>\n"
+                     "    <string>--port</string>\n"
+                     "    <string>" port "</string>\n"
+                     "  </array>\n"
+                     "  <key>EnvironmentVariables</key>\n  <dict>\n"
+                     "    <key>PATH</key><string>" (xml-escape path-env) "</string>\n"
+                     "    <key>FAKELLM_CONFIG</key><string>" (xml-escape cfg-abs) "</string>\n"
+                     "  </dict>\n"
+                     "  <key>WorkingDirectory</key><string>" (xml-escape (dirname cfg-abs)) "</string>\n"
+                     "  <key>RunAtLoad</key><true/>\n"
+                     "  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key><false/>\n  </dict>\n"
+                     "  <key>StandardOutPath</key><string>" (xml-escape (join log-dir "service.out.log")) "</string>\n"
+                     "  <key>StandardErrorPath</key><string>" (xml-escape (join log-dir "service.err.log")) "</string>\n"))
+                 (js-object :encoding "utf8" :mode 384)))
+        (await (run-command "launchctl" (js-array "bootout" (str "gui/" (current-uid) "/" SERVICE_LABEL))))
+        (await (run-command "launchctl" (js-array "enable" (str "gui/" (current-uid) "/" SERVICE_LABEL))))
+        (let ((bs (await (run-command "launchctl" (js-array "bootstrap" (str "gui/" (current-uid)) plist-path)))))
+          (unless (= (get bs :code) 0)
+            (throw (new globalThis.Error (str "launchctl bootstrap failed: " (str-trim (get bs :stderr)))))))
+        (let ((health (await (wait-for-health host port 10000)))
+              (menubar-info (if with-menubar
+                                (await (install-darwin-menubar project-dir cfg-abs))
+                              nil)))
+          (js-object
+            :ok (truthy? (get health :ok))
+            :label SERVICE_LABEL
+            :plist_path plist-path
+            :config_path cfg-abs
+            :cli_link cli-link
+            :base_url (str "http://" host ":" port)
+            :logs log-dir
+            :health health
+            :menubar menubar-info)))))
+
+  (defasync darwin-service-uninstall ()
+    (await (darwin-service-stop))
+    (await (rm (service-plist-path) (js-object :force t)))
+    (let ((mb (await (uninstall-darwin-menubar))))
+      (js-object :ok t :service_removed (service-plist-path) :menubar mb)))
+
+  (export SERVICE_LABEL MENUBAR_LABEL APP_NAME
+          service-plist-path menubar-plist-path logs-dir
+          run-command parse-launchctl-status probe-http-health read-host-port
+          darwin-service-status darwin-service-start darwin-service-stop
+          darwin-service-restart darwin-service-install darwin-service-uninstall
+          build-darwin-menubar install-darwin-menubar uninstall-darwin-menubar))

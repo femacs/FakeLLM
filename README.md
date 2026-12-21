@@ -199,6 +199,35 @@ FakeLLM is a **local, tool-facing simulator and test harness**, NOT a subscripti
 
 ---
 
+## Persistent Service, Backend Switching &amp; macOS Menu Bar
+
+Run FakeLLM continuously with a persistent JSON configuration (`~/.config/fakellm/config.json` by default, override with `--config` or `FAKELLM_CONFIG`):
+
+```sh
+# Install macOS LaunchAgent service + native menu bar status icon app
+./bin/fakellm service install --with-menubar
+
+# Manage the background service
+./bin/fakellm service status
+./bin/fakellm service restart
+./bin/fakellm service stop      # disables & boots out (KeepAlive will not respawn)
+./bin/fakellm service start
+
+# Inspect & hot-switch the active backend
+./bin/fakellm backends
+./bin/fakellm switch <backend-id>
+```
+
+Backends can be switched live from four surfaces:
+
+- **Config file**: edit `~/.config/fakellm/config.json` and send `SIGHUP` or `POST /__fake/reload-config`.
+- **Web Console**: click any backend button in `http://127.0.0.1:8787/__fake/ui`.
+- **HTTP Admin API**: `GET /__fake/active-backend` and `POST /__fake/active-backend` with `{"backend_id":"<id>","persist":true}`.
+- **MCP Tools**: `fakellm_get_active_backend` and `fakellm_switch_backend` (so connected AI tools can inspect and switch backends themselves).
+- **macOS Menu Bar**: `FakeLLM Control.app` displays live service status and one-click backend switching; quitting the menu bar icon leaves the background service running.
+
+---
+
 ## Development
 
 ```sh

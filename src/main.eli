@@ -1,7 +1,14 @@
 (module fakellm.main
   (import "node:fs/promises" readFile writeFile)
-  (import "./util.eli" present? as-string str-lower str-starts-with? safe-json-parse)
+  (import "node:path" dirname resolve)
+  (import "./util.eli" truthy? present? as-string str-lower str-starts-with? safe-json-parse)
   (import "./store.eli" load-scenario-object register-backend add-route)
+  (import "./config.eli" default-config-path read-config-file write-config-file
+          apply-config-to-store reload-config-from-disk)
+  (import "./service/darwin.eli" darwin-service-status darwin-service-start
+          darwin-service-stop darwin-service-restart darwin-service-install
+          darwin-service-uninstall build-darwin-menubar install-darwin-menubar
+          uninstall-darwin-menubar)
   (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
   (import "./bridge.eli" VALID_EFFORTS valid-effort?)
   (import "./server.eli" create-fakellm-server)
@@ -14,12 +21,19 @@
       "FakeLLM " VERSION " — Multi-provider LLM API simulator (written in Eliscript)\n\n"
       "Usage:\n"
       "  fakellm serve [options]    Start multi-provider HTTP/SSE server + control UI (default)\n"
+      "  fakellm status [options]   Query running service status & active backend\n"
+      "  fakellm backends [options] List configured backends and highlight active\n"
+      "  fakellm switch <id>        Switch active backend (live service + config)\n"
+      "  fakellm service <cmd>      Manage macOS LaunchAgent: install|uninstall|status|start|stop|restart\n"
+      "  fakellm menubar <cmd>      Manage macOS menu bar app: build|install|uninstall\n"
       "  fakellm mcp [options]      Start stdio MCP server (integrated HTTP or --server proxy)\n"
       "  fakellm connect [tool]     Print local client & MCP driver config snippet (model-agnostic)\n"
       "  fakellm smoke              Run built-in end-to-end protocol smoke check on loopback\n"
       "  fakellm version            Print version\n"
       "  fakellm help               Show this help\n\n"
       "Options:\n"
+      "  --config <path>            Load persistent config JSON (default: ~/.config/fakellm/config.json)\n"
+      "  --with-menubar             Also build & install macOS menu bar icon app on `service install`\n"
       "  --host <addr>              Bind address (default: 127.0.0.1)\n"
       "  --port <num>               Bind port, 0 for ephemeral (default: 8787)\n"
       "  --mode <m>                 virtual | mcp | external (default: virtual; mcp for `mcp`)\n"
@@ -27,7 +41,7 @@
       "  --backend-tool <name>      Default bridge backend tool label (e.g. builtin, opencode, pi)\n"
       "  --backend-model <id>       Default bridge backend model override\n"
       "  --context-window <n>       Default bridge context window token budget\n"
-      "  --reasoning-effort <lvl>   inherit | none | low | medium | high\n"
+      "  --reasoning-effort <lvl>   inherit | none | low | medium | high | xhigh | max\n"
       "  --scenario <file>          Load scenario JSON file on startup\n"
       "  --api-key <key>            Require matching API key (returns authentic 401 otherwise)\n"
       "  --driver-cmd <cmd>         User-supplied command speaking open JSON stdin->stdout contract\n"
@@ -145,9 +159,14 @@
   (defun parse-args (argv)
     (let* ((opts (js-object
                    :command "serve"
+                   :subcmd ""
                    :tool "generic"
                    :host "127.0.0.1"
                    :port 8787
+                   :host_set false
+                   :port_set false
+                   :config_path nil
+                   :with_menubar false
                    :mode nil
                    :preset "smart"
                    :backend_tool nil
@@ -169,11 +188,18 @@
       (when (> len 0)
         (let ((first (aref argv 0)))
           (cond
-            ((or (= first "serve") (= first "mcp") (= first "connect") (= first "smoke") (= first "help") (= first "version"))
+            ((or (= first "serve") (= first "mcp") (= first "connect") (= first "smoke")
+                 (= first "help") (= first "version") (= first "status") (= first "backends")
+                 (= first "switch") (= first "service") (= first "menubar"))
              (put opts :command first)
              (setq i 1)
              (when (and (= first "connect") (< i len) (not (str-starts-with? (aref argv i) "-")))
                (put opts :tool (aref argv i))
+               (setq i 2))
+             (when (and (or (= first "switch") (= first "service") (= first "menubar"))
+                        (< i len)
+                        (not (str-starts-with? (aref argv i) "-")))
+               (put opts :subcmd (aref argv i))
                (setq i 2)))
             ((or (= first "--help") (= first "-h"))
              (put opts :command "help")
@@ -188,8 +214,10 @@
             ((or (= arg "--help") (= arg "-h")) (put opts :command "help"))
             ((or (= arg "--version") (= arg "-v")) (put opts :command "version"))
             ((= arg "--quiet") (put opts :quiet t))
-            ((= arg "--host") (put opts :host (require-flag-val "--host" next)) (setq i (1+ i)))
-            ((= arg "--port") (put opts :port (parse-port-val next)) (setq i (1+ i)))
+            ((= arg "--with-menubar") (put opts :with_menubar t))
+            ((= arg "--config") (put opts :config_path (require-flag-val "--config" next)) (setq i (1+ i)))
+            ((= arg "--host") (put opts :host (require-flag-val "--host" next)) (put opts :host_set t) (setq i (1+ i)))
+            ((= arg "--port") (put opts :port (parse-port-val next)) (put opts :port_set t) (setq i (1+ i)))
             ((= arg "--mode")
              (let ((m (str-lower (require-flag-val "--mode" next))))
                (unless (or (= m "virtual") (= m "mcp") (= m "external"))
@@ -208,7 +236,7 @@
             ((= arg "--reasoning-effort")
              (let ((eff (str-lower (require-flag-val "--reasoning-effort" next))))
                (unless (valid-effort? eff)
-                 (throw (cli-error (str "Invalid --reasoning-effort value (expected inherit|none|low|medium|high): " next))))
+                 (throw (cli-error (str "Invalid --reasoning-effort value (expected inherit|none|low|medium|high|xhigh|max): " next))))
                (put opts :reasoning_effort eff)
                (setq i (1+ i))))
             ((= arg "--scenario") (put opts :scenario (require-flag-val "--scenario" next)) (setq i (1+ i)))
@@ -320,16 +348,42 @@
                  (js-call (as-string (get (get (aref (get br-j :choices) 0) :message) :content) "") :includes "python"))))
         (let* ((mcp (await (funcall post-j "/mcp" (js-object :jsonrpc "2.0" :id 1 :method "tools/list"))))
                (mcpj (await (js-call mcp :json))))
-          (funcall assert-ok "MCP /mcp tools/list" (and (= (get mcp :status) 200) (= (js-length (get (get mcpj :result) :tools)) 20))))
+          (funcall assert-ok "MCP /mcp tools/list" (and (= (get mcp :status) 200) (= (js-length (get (get mcpj :result) :tools)) 22))))
+        (let* ((sw (await (funcall post-j "/mcp"
+                            (js-object :jsonrpc "2.0" :id 2 :method "tools/call"
+                              :params (js-object :name "fakellm_switch_backend"
+                                        :arguments (js-object :backend_id "smoke-coder" :persist false))))))
+               (swj (await (js-call sw :json)))
+               (ga (await (funcall post-j "/mcp"
+                            (js-object :jsonrpc "2.0" :id 3 :method "tools/call"
+                              :params (js-object :name "fakellm_get_active_backend"
+                                        :arguments (js-object))))))
+               (gaj (await (js-call ga :json)))
+               (ga-txt (get (aref (get (get gaj :result) :content) 0) :text))
+               (ga-obj (safe-json-parse ga-txt nil)))
+          (funcall assert-ok "MCP switch/get active backend"
+            (and (= (get sw :status) 200)
+                 (= (get (get swj :result) :isError) false)
+                 (present? ga-obj)
+                 (= (get ga-obj :active_backend) "smoke-coder"))))
         (js-call (get globalThis.process :stdout) :write
           (str "FakeLLM smoke passed: " (js-length checks) "/" (js-length checks) " checks OK\n"))
         checks
         (finally
           (await (funcall (get app :stop)))))))
 
+  (defun detect-project-dir ()
+    (let ((entry (aref (get globalThis.process :argv) 1)))
+      (if (present? entry)
+          (resolve (dirname (resolve entry)) "..")
+        (resolve "."))))
+
   (defasync run-main (argv)
     (let* ((opts (parse-args argv))
-           (cmd (get opts :command)))
+           (cmd (get opts :command))
+           (cfg-path (if (present? (get opts :config_path))
+                         (resolve (get opts :config_path))
+                       (default-config-path))))
       (cond
         ((= cmd "version")
          (js-call (get globalThis.process :stdout) :write (str VERSION "\n")))
@@ -340,6 +394,81 @@
         ((= cmd "connect")
          (js-call (get globalThis.process :stdout) :write
            (format-connect-snippet (get opts :tool) (get opts :host) (get opts :port))))
+        ((= cmd "status")
+         (let ((st (await (darwin-service-status cfg-path))))
+           (js-call (get globalThis.process :stdout) :write (str (JSON/stringify st nil 2) "\n"))))
+        ((= cmd "backends")
+         (let* ((st (await (darwin-service-status cfg-path)))
+                (healthy (and (present? (get st :health)) (truthy? (get (get st :health) :ok))))
+                (data (if healthy (get (get st :health) :data) (get st :config)))
+                (active (as-string (and data (get data :active_backend)) "virtual-default"))
+                (bes (if (and (present? data) (Array/isArray (get data :backends))) (get data :backends) (js-array)))
+                (i 0))
+           (while (< i (js-length bes))
+             (let* ((b (aref bes i))
+                    (bid (as-string (get b :id) ""))
+                    (mark (if (= bid active) "*" " ")))
+               (js-call (get globalThis.process :stdout) :write
+                 (str mark " " bid "  (" (as-string (or (get b :label) bid) bid) ")  [" (as-string (get b :kind) "virtual") "]\n")))
+             (setq i (1+ i)))))
+        ((= cmd "switch")
+         (let ((bid (as-string (get opts :subcmd) "")))
+           (unless (> (js-length bid) 0)
+             (throw (cli-error "Usage: fakellm switch <backend_id> [--config path]")))
+           (let* ((st (await (darwin-service-status cfg-path)))
+                  (healthy (and (present? (get st :health)) (truthy? (get (get st :health) :ok)))))
+             (if healthy
+                 (let* ((resp (await (globalThis.fetch (str (get st :base_url) "/__fake/active-backend")
+                                       (js-object :method "POST"
+                                         :headers (js-object "Content-Type" "application/json")
+                                         :body (JSON/stringify (js-object :backend_id bid :persist t))))))
+                        (body (await (js-call resp :json))))
+                   (unless (truthy? (get resp :ok))
+                     (throw (cli-error (as-string (get body :error) "Switch failed"))))
+                   (js-call (get globalThis.process :stdout) :write
+                     (str "Switched active backend to: " bid " (persisted=" (truthy? (get body :persisted)) ")\n")))
+               (let ((cfg (await (read-config-file cfg-path))))
+                 (put cfg :active_backend bid)
+                 (await (write-config-file cfg-path cfg))
+                 (js-call (get globalThis.process :stdout) :write
+                   (str "Service offline; saved active_backend=" bid " in " cfg-path "\n")))))))
+        ((= cmd "service")
+         (let ((sub (str-lower (as-string (get opts :subcmd) "status")))
+               (pdir (detect-project-dir)))
+           (cond
+             ((= sub "install")
+              (let ((res (await (darwin-service-install pdir cfg-path (js-object :with_menubar (truthy? (get opts :with_menubar)))))))
+                (js-call (get globalThis.process :stdout) :write (str (JSON/stringify res nil 2) "\n"))))
+             ((= sub "uninstall")
+              (let ((res (await (darwin-service-uninstall))))
+                (js-call (get globalThis.process :stdout) :write (str (JSON/stringify res nil 2) "\n"))))
+             ((= sub "start")
+              (await (darwin-service-start))
+              (js-call (get globalThis.process :stdout) :write "FakeLLM service started.\n"))
+             ((= sub "stop")
+              (await (darwin-service-stop))
+              (js-call (get globalThis.process :stdout) :write "FakeLLM service stopped.\n"))
+             ((= sub "restart")
+              (await (darwin-service-restart))
+              (js-call (get globalThis.process :stdout) :write "FakeLLM service restarted.\n"))
+             ((= sub "status")
+              (let ((res (await (darwin-service-status cfg-path))))
+                (js-call (get globalThis.process :stdout) :write (str (JSON/stringify res nil 2) "\n"))))
+             (t (throw (cli-error (str "Unknown service subcommand: " sub)))))))
+        ((= cmd "menubar")
+         (let ((sub (str-lower (as-string (get opts :subcmd) "install")))
+               (pdir (detect-project-dir)))
+           (cond
+             ((= sub "build")
+              (let ((out (await (build-darwin-menubar pdir))))
+                (js-call (get globalThis.process :stdout) :write (str out "\n"))))
+             ((= sub "install")
+              (let ((res (await (install-darwin-menubar pdir cfg-path))))
+                (js-call (get globalThis.process :stdout) :write (str (JSON/stringify res nil 2) "\n"))))
+             ((= sub "uninstall")
+              (let ((res (await (uninstall-darwin-menubar))))
+                (js-call (get globalThis.process :stdout) :write (str (JSON/stringify res nil 2) "\n"))))
+             (t (throw (cli-error (str "Unknown menubar subcommand: " sub)))))))
         ((and (= cmd "mcp") (present? (get opts :server_url)))
          (unless (get opts :quiet)
            (js-call (get globalThis.process :stderr) :write
@@ -347,55 +476,68 @@
          (start-mcp-stdio nil (get opts :server_url)
            (lambda () (js-call globalThis.process :exit 0))))
         (t
-         (unless (is-loopback-host? (get opts :host))
-           (js-call (get globalThis.process :stderr) :write
-             (str "FakeLLM warning: binding non-loopback host " (get opts :host) " — intended for local/trusted testing only.\n")))
-         (let* ((app (create-fakellm-server opts))
-                (store (get app :store))
-                (scenario-path (get opts :scenario)))
-           (when (or (present? (get opts :backend_tool))
-                     (present? (get opts :backend_model))
-                     (> (get opts :context_window) 0)
-                     (not (= (get opts :reasoning_effort) "inherit")))
-             (let ((cli-kind (if (or (= (get opts :mode) "mcp") (= (get opts :mode) "external"))
-                                 (get opts :mode)
-                               "virtual")))
-               (register-backend store
-                 (js-object
-                   :id "cli-default"
-                   :kind cli-kind
-                   :tool (or (get opts :backend_tool) cli-kind)
-                   :has_model (present? (get opts :backend_model))
-                   :model (or (get opts :backend_model) "")
-                   :context_window (get opts :context_window)
-                   :context_strategy (if (> (get opts :context_window) 0) "sliding_window" "full")
-                   :reasoning_effort (get opts :reasoning_effort)
-                   :preset (get opts :preset)
-                   :driver_cmd (get opts :driver_cmd)
-                   :driver_url (get opts :driver_url)))
-               (add-route store (js-object :id "cli-route" :match (js-object) :backend "cli-default"))))
-           (when (present? scenario-path)
-             (let* ((content (await (readFile scenario-path "utf8")))
-                    (obj (safe-json-parse content nil)))
-               (unless (present? obj)
-                 (throw (new globalThis.Error (str "Invalid scenario JSON: " scenario-path))))
-               (load-scenario-object store obj)))
-           (let ((url (await (funcall (get app :start)))))
-             (when (present? (get opts :print_url_file))
-               (await (writeFile (get opts :print_url_file) (str url "\n") "utf8")))
-             (let ((stream (if (= cmd "mcp")
-                               (get globalThis.process :stderr)
-                             (get globalThis.process :stdout))))
-               (unless (get opts :quiet)
-                 (js-call stream :write
-                   (str "FakeLLM " VERSION " listening on " url " (mode=" (get store :mode) ")\n"))))
-             (let ((shutdown (lambda ()
-                               (js-call (funcall (get app :stop)) :then
-                                 (lambda () (js-call globalThis.process :exit 0))))))
-               (when (= cmd "mcp")
-                 (start-mcp-stdio store nil shutdown))
-               (js-call globalThis.process :on "SIGINT" shutdown)
-               (js-call globalThis.process :on "SIGTERM" shutdown))))))))
+         (let ((cfg-obj nil))
+           (when (present? (get opts :config_path))
+             (setq cfg-obj (await (read-config-file cfg-path)))
+             (when (and (not (truthy? (get opts :host_set))) (present? (get cfg-obj :host)))
+               (put opts :host (as-string (get cfg-obj :host) "127.0.0.1")))
+             (when (and (not (truthy? (get opts :port_set))) (= (value-type (get cfg-obj :port)) "number"))
+               (put opts :port (get cfg-obj :port))))
+           (unless (is-loopback-host? (get opts :host))
+             (js-call (get globalThis.process :stderr) :write
+               (str "FakeLLM warning: binding non-loopback host " (get opts :host) " — intended for local/trusted testing only.\n")))
+           (let* ((app (create-fakellm-server opts))
+                  (store (get app :store))
+                  (scenario-path (get opts :scenario)))
+             (when (present? cfg-obj)
+               (apply-config-to-store store cfg-obj cfg-path t))
+             (when (or (present? (get opts :backend_tool))
+                       (present? (get opts :backend_model))
+                       (> (get opts :context_window) 0)
+                       (not (= (get opts :reasoning_effort) "inherit")))
+               (let ((cli-kind (if (or (= (get opts :mode) "mcp") (= (get opts :mode) "external"))
+                                   (get opts :mode)
+                                 "virtual")))
+                 (register-backend store
+                   (js-object
+                     :id "cli-default"
+                     :kind cli-kind
+                     :tool (or (get opts :backend_tool) cli-kind)
+                     :has_model (present? (get opts :backend_model))
+                     :model (or (get opts :backend_model) "")
+                     :context_window (get opts :context_window)
+                     :context_strategy (if (> (get opts :context_window) 0) "sliding_window" "full")
+                     :reasoning_effort (get opts :reasoning_effort)
+                     :preset (get opts :preset)
+                     :driver_cmd (get opts :driver_cmd)
+                     :driver_url (get opts :driver_url)))
+                 (add-route store (js-object :id "cli-route" :match (js-object) :backend "cli-default"))))
+             (when (present? scenario-path)
+               (let* ((content (await (readFile scenario-path "utf8")))
+                      (obj (safe-json-parse content nil)))
+                 (unless (present? obj)
+                   (throw (new globalThis.Error (str "Invalid scenario JSON: " scenario-path))))
+                 (load-scenario-object store obj)))
+             (let ((url (await (funcall (get app :start)))))
+               (when (present? (get opts :print_url_file))
+                 (await (writeFile (get opts :print_url_file) (str url "\n") "utf8")))
+               (let ((stream (if (= cmd "mcp")
+                                 (get globalThis.process :stderr)
+                               (get globalThis.process :stdout))))
+                 (unless (get opts :quiet)
+                   (js-call stream :write
+                     (str "FakeLLM " VERSION " listening on " url " (mode=" (get store :mode) " active=" (get store :active_backend) ")\n"))))
+               (let ((shutdown (lambda ()
+                                 (js-call (funcall (get app :stop)) :then
+                                   (lambda () (js-call globalThis.process :exit 0))))))
+                 (when (= cmd "mcp")
+                   (start-mcp-stdio store nil shutdown))
+                 (js-call globalThis.process :on "SIGHUP"
+                   (lambda ()
+                     (when (present? (get store :config_path))
+                       (js-call (reload-config-from-disk store) :catch (lambda (_e) nil)))))
+                 (js-call globalThis.process :on "SIGINT" shutdown)
+                 (js-call globalThis.process :on "SIGTERM" shutdown)))))))))
 
   (let ((argv (js-call (get globalThis.process :argv) :slice 2)))
     (when (let ((entry (aref (get globalThis.process :argv) 1)))

@@ -298,7 +298,7 @@
            (list-resp (await (post-json "/mcp" (js-object :jsonrpc "2.0" :id 2 :method "tools/list"))))
            (list-json (await (js-call list-resp :json))))
       (js-call assert :equal (get (get (get init-json :result) :serverInfo) :name) "fakellm")
-      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 20))
+      (js-call assert :equal (js-length (get (get list-json :result) :tools)) 22))
     ;; Register model-less tool driver peers (e.g., opencode & pi with no model configured)
     (await (post-json "/mcp"
              (js-object :jsonrpc "2.0" :id 20 :method "tools/call"
@@ -692,4 +692,48 @@
            (bj (await (js-call br :json)))
            (blist (JSON/parse (get (aref (get (get bj :result) :content) 0) :text))))
       (js-call assert :ok (>= (js-length blist) 4)))))
+
+  (test "hot-switching active backend via Admin API and MCP tools" (async ()
+    (await (admin-post "/__fake/backends"
+             (js-object :id "sw-coder" :label "Coder Profile" :kind "virtual" :tool "builtin" :preset "coder")))
+    (await (admin-post "/__fake/backends"
+             (js-object :id "sw-reviewer" :label "Reviewer Profile" :kind "virtual" :tool "builtin" :preset "reviewer")))
+    ;; Switch via Admin API
+    (let* ((ar (await (post-json "/__fake/active-backend" (js-object :backend_id "sw-coder" :persist false))))
+           (aj (await (js-call ar :json))))
+      (js-call assert :equal (get ar :status) 200)
+      (js-call assert :equal (get aj :active_backend) "sw-coder"))
+    (let* ((cr (await (post-json "/v1/chat/completions"
+                        (js-object :model "gpt-4.1" :stream false
+                          :messages (js-array (js-object :role "user" :content "go function"))))))
+           (cj (await (js-call cr :json))))
+      (js-call assert :ok (js-call (get (get (aref (get cj :choices) 0) :message) :content) :includes "```go")))
+    ;; Switch via MCP tool
+    (let* ((mr (await (post-json "/mcp"
+                        (js-object :jsonrpc "2.0" :id 201 :method "tools/call"
+                          :params (js-object :name "fakellm_switch_backend"
+                                    :arguments (js-object :backend_id "sw-reviewer" :persist false))))))
+           (mj (await (js-call mr :json))))
+      (js-call assert :equal (get (get mj :result) :isError) false))
+    (let* ((gr (await (post-json "/mcp"
+                        (js-object :jsonrpc "2.0" :id 202 :method "tools/call"
+                          :params (js-object :name "fakellm_get_active_backend"
+                                    :arguments (js-object))))))
+           (gj (await (js-call gr :json)))
+           (gobj (JSON/parse (get (aref (get (get gj :result) :content) 0) :text))))
+      (js-call assert :equal (get gobj :active_backend) "sw-reviewer"))
+    (let* ((rr (await (post-json "/deepseek/v1/chat/completions"
+                        (js-object :model "deepseek-chat" :stream false
+                          :messages (js-array (js-object :role "user" :content "review diff"))))))
+           (rj (await (js-call rr :json))))
+      (js-call assert :ok (js-call (get (get (aref (get rj :choices) 0) :message) :content) :includes "Verdict")))
+    ;; Unknown backend returns 404 / isError
+    (let ((bad (await (post-json "/__fake/active-backend" (js-object :backend_id "no-such-be" :persist false)))))
+      (js-call assert :equal (get bad :status) 404))
+    (let* ((mbad (await (post-json "/mcp"
+                          (js-object :jsonrpc "2.0" :id 203 :method "tools/call"
+                            :params (js-object :name "fakellm_switch_backend"
+                                      :arguments (js-object :backend_id "no-such-be"))))))
+           (mbj (await (js-call mbad :json))))
+      (js-call assert :equal (get (get mbj :result) :isError) t))))
 )

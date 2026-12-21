@@ -5,8 +5,10 @@
           wait-pending resolve-pending enqueue-item clear-queue add-rule
           clear-rules set-global-fault register-driver list-drivers
           unregister-driver register-backend list-backends unregister-backend
+          get-active-backend set-active-backend
           add-route list-routes clear-routes set-preset
           load-scenario-object export-scenario reset-store)
+  (import "./config.eli" persist-active-backend reload-config-from-disk)
   (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
 
   (defconst DASHBOARD_HTML
@@ -42,6 +44,8 @@
       "<a class=\"btn\" href=\"/__fake/export?format=queue&amp;download=1\">Export Scenario (Queue)</a>"
       "<a class=\"btn\" href=\"/__fake/export?format=rules&amp;download=1\">Export Scenario (Rules)</a>"
       "</div>"
+      "<div class=\"card\"><h3>Active Backend (One-Click Switch) <button onclick=\"reloadConfig()\">Reload Config</button></h3>"
+      "<div id=\"active-backends\"><span class=\"hint\">Loading...</span></div></div>"
       "<div class=\"grid\">"
       "<div class=\"card\"><h3>Mode, Preset &amp; Fault Injection</h3>"
       "<div>Mode: "
@@ -108,6 +112,8 @@
       "function togglePause(){paused=!paused;document.getElementById('pause-btn').textContent=paused?'Resume Refresh':'Pause Refresh';if(!paused)refresh();}"
       "async function setMode(m){await api('/__fake/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:m})});refresh();}"
       "async function setPreset(p){await api('/__fake/preset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preset:p})});refresh();}"
+      "async function switchBackend(id){await api('/__fake/active-backend',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backend_id:id,persist:true})});refresh();}"
+      "async function reloadConfig(){const r=await api('/__fake/reload-config',{method:'POST'});if(r.error)alert(r.error);refresh();}"
       "async function setFault(f){await api('/__fake/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(f)});refresh();}"
       "async function clearFault(){await api('/__fake/fault',{method:'DELETE'});refresh();}"
       "async function resetAll(){pendingCache.clear();document.getElementById('pending').innerHTML='<span class=\"hint\">None</span>';await api('/__fake/reset',{method:'POST'});refresh();}"
@@ -151,7 +157,10 @@
       "if(paused)return;"
       "try{"
       "const st=await api('/__fake/health');"
-      "document.getElementById('status').textContent='mode='+st.mode+' | preset='+(st.preset||'smart')+' | reqs='+st.requests_count+' | pending='+st.pending_count+' | backends='+(st.backends_count||1)+' | routes='+(st.routes_count||0)+' | fault='+(st.global_fault?JSON.stringify(st.global_fault.fault):'none');"
+      "document.getElementById('status').textContent='active='+(st.active_backend||'virtual-default')+' | mode='+st.mode+' | preset='+(st.preset||'smart')+' | reqs='+st.requests_count+' | pending='+st.pending_count+' | backends='+(st.backends_count||1)+' | routes='+(st.routes_count||0)+' | fault='+(st.global_fault?JSON.stringify(st.global_fault.fault):'none');"
+      "const abWrap=document.getElementById('active-backends');const abList=st.backends||[];"
+      "abWrap.innerHTML=abList.length?abList.map(b=>'<button class=\"'+(st.active_backend===b.id?'active-mode':'')+'\" data-bid=\"'+esc(b.id)+'\">'+esc((st.active_backend===b.id?'● ':'○ ')+(b.label||b.id)+' ['+b.kind+']')+'</button>').join(''):'<span class=\"hint\">None</span>';"
+      "abWrap.querySelectorAll('button[data-bid]').forEach(btn=>{btn.onclick=()=>switchBackend(btn.getAttribute('data-bid'));});"
       "['virtual','mcp','external'].forEach(m=>{const b=document.getElementById('mode-'+m);if(b)b.className=st.mode===m?'active-mode':'';});"
       "['smart','coder','reviewer','concise','echo','chaos'].forEach(p=>{const b=document.getElementById('preset-'+p);if(b)b.className=(st.preset||'smart')===p?'active-mode':'';});"
       "const pend=await api('/__fake/pending');syncPending(pend);"
@@ -260,6 +269,41 @@
            (if (unregister-backend store id)
                (write-json res 200 (js-object :ok t :id id))
              (write-json res 404 (js-object :error "backend not found or protected" :id id))))
+         t)
+        ((= pathname "/__fake/active-backend")
+         (cond
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (or (safe-json-parse raw nil) (js-object)))
+                   (bid (as-string (or (get body :backend_id) (get body :backend)) ""))
+                   (persist-p (if (undefined? (get body :persist)) t (truthy? (get body :persist))))
+                   (updated (set-active-backend store bid)))
+              (if (not (present? updated))
+                  (write-json res 404
+                    (js-object :ok false
+                      :error (str "Unknown backend_id: " bid)
+                      :available (js-call (list-backends store) :map (lambda (b) (get b :id)))))
+                (let ((persisted (if persist-p (await (persist-active-backend store bid)) false)))
+                  (let ((snap (status-snapshot store)))
+                    (put snap :persisted persisted)
+                    (write-json res 200 snap))))))
+           (t
+            (let ((snap (status-snapshot store)))
+              (write-json res 200
+                (js-object :ok t
+                  :active_backend (get snap :active_backend)
+                  :active (get-active-backend store)
+                  :mode (get snap :mode)
+                  :preset (get snap :preset)
+                  :backends (get snap :backends)
+                  :endpoints (get snap :endpoints))))))
+         t)
+        ((and (= pathname "/__fake/reload-config") (= method "post"))
+         (try
+           (await (reload-config-from-disk store))
+           (write-json res 200 (status-snapshot store))
+           (catch err
+             (write-json res 400 (js-object :ok false :error (or (get err :message) (str err))))))
          t)
         ((= pathname "/__fake/routes")
          (cond

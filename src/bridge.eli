@@ -4,7 +4,7 @@
 
   (defconst VALID_BACKEND_KINDS (js-array "virtual" "mcp" "external"))
   (defconst VALID_CONTEXT_STRATEGIES (js-array "full" "sliding_window" "head_tail"))
-  (defconst VALID_EFFORTS (js-array "inherit" "none" "low" "medium" "high"))
+  (defconst VALID_EFFORTS (js-array "inherit" "none" "low" "medium" "high" "xhigh" "max"))
 
   (defun valid-backend-kind? (k)
     (js-call VALID_BACKEND_KINDS :includes (str-lower (as-string k ""))))
@@ -188,61 +188,70 @@
                    (put (get hit :override) :preset hdr-preset))
                  hit)
              (let* ((mode (str-lower (as-string (get store :mode) "virtual")))
-                    (default-be (cond
-                                  ((or (= mode "mcp") (= mode "manual"))
-                                   (js-object
-                                     :id "mcp-default"
-                                     :kind "mcp"
-                                     :tool "mcp"
-                                     :has_model false
-                                     :model ""
-                                     :context_window 0
-                                     :context_strategy "full"
-                                     :reasoning_effort "inherit"
-                                     :thinking_budget nil
-                                     :temperature nil
-                                     :max_tokens nil
-                                     :system_prompt ""
-                                     :preset (or (get store :preset) "smart")
-                                     :fallback "none"))
-                                  ((= mode "external")
-                                   (js-object
-                                     :id "external-default"
-                                     :kind "external"
-                                     :tool "external"
-                                     :has_model false
-                                     :model ""
-                                     :context_window 0
-                                     :context_strategy "full"
-                                     :reasoning_effort "inherit"
-                                     :thinking_budget nil
-                                     :temperature nil
-                                     :max_tokens nil
-                                     :system_prompt ""
-                                     :preset (or (get store :preset) "smart")
-                                     :driver_cmd (get store :driver_cmd)
-                                     :driver_url (get store :driver_url)
-                                     :fallback "none"))
-                                  (t
-                                   (or (get-backend store "virtual-default")
-                                       (js-object
-                                         :id "virtual-default"
-                                         :kind "virtual"
-                                         :tool "builtin"
-                                         :has_model false
-                                         :model ""
-                                         :context_window 0
-                                         :context_strategy "full"
-                                         :reasoning_effort "inherit"
-                                         :thinking_budget nil
-                                         :temperature nil
-                                         :max_tokens nil
-                                         :system_prompt ""
-                                         :preset (or (get store :preset) "smart")
-                                         :fallback "none"))))))
-               (js-object :backend default-be
-                 :override (if (present? hdr-preset) (js-object :preset hdr-preset) (js-object))
-                 :matched_by "mode"))))))))
+                    (active-id (as-string (get store :active_backend) "virtual-default"))
+                    (active-be (if (and (not (= active-id "virtual-default"))
+                                        (present? (get-backend store active-id)))
+                                   (get-backend store active-id)
+                                 nil)))
+               (if (present? active-be)
+                   (js-object :backend active-be
+                     :override (if (present? hdr-preset) (js-object :preset hdr-preset) (js-object))
+                     :matched_by "active_backend")
+                 (let ((default-be (cond
+                                     ((or (= mode "mcp") (= mode "manual"))
+                                      (js-object
+                                        :id "mcp-default"
+                                        :kind "mcp"
+                                        :tool "mcp"
+                                        :has_model false
+                                        :model ""
+                                        :context_window 0
+                                        :context_strategy "full"
+                                        :reasoning_effort "inherit"
+                                        :thinking_budget nil
+                                        :temperature nil
+                                        :max_tokens nil
+                                        :system_prompt ""
+                                        :preset (or (get store :preset) "smart")
+                                        :fallback "none"))
+                                     ((= mode "external")
+                                      (js-object
+                                        :id "external-default"
+                                        :kind "external"
+                                        :tool "external"
+                                        :has_model false
+                                        :model ""
+                                        :context_window 0
+                                        :context_strategy "full"
+                                        :reasoning_effort "inherit"
+                                        :thinking_budget nil
+                                        :temperature nil
+                                        :max_tokens nil
+                                        :system_prompt ""
+                                        :preset (or (get store :preset) "smart")
+                                        :driver_cmd (get store :driver_cmd)
+                                        :driver_url (get store :driver_url)
+                                        :fallback "none"))
+                                     (t
+                                      (or (get-backend store "virtual-default")
+                                          (js-object
+                                            :id "virtual-default"
+                                            :kind "virtual"
+                                            :tool "builtin"
+                                            :has_model false
+                                            :model ""
+                                            :context_window 0
+                                            :context_strategy "full"
+                                            :reasoning_effort "inherit"
+                                            :thinking_budget nil
+                                            :temperature nil
+                                            :max_tokens nil
+                                            :system_prompt ""
+                                            :preset (or (get store :preset) "smart")
+                                            :fallback "none"))))))
+                   (js-object :backend default-be
+                     :override (if (present? hdr-preset) (js-object :preset hdr-preset) (js-object))
+                     :matched_by "mode"))))))))))
 
   (defun build-bridge-envelope (store req target)
     (let* ((be (get target :backend))

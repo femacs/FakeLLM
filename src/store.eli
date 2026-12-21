@@ -13,6 +13,8 @@
         :started_at (now-ms)
         :mode (as-string (get opts :mode) "virtual")
         :preset (as-string (get opts :preset) "smart")
+        :active_backend "virtual-default"
+        :config_path (if (present? (get opts :config_path)) (as-string (get opts :config_path)) nil)
         :base_url (as-string (get opts :base_url) "")
         :expected_api_key (if (present? (get opts :expected_api_key)) (as-string (get opts :expected_api_key)) "")
         :default_latency_ms (if (= (value-type (get opts :default_latency_ms)) "number") (get opts :default_latency_ms) 0)
@@ -26,6 +28,7 @@
                     (js-call bm :set "virtual-default"
                       (js-object
                         :id "virtual-default"
+                        :label "Built-in Zero-AI"
                         :kind "virtual"
                         :tool "builtin"
                         :has_model false
@@ -527,6 +530,9 @@
                  (new-id "be")))
            (entry (js-object
                     :id id
+                    :label (if (and (present? spec) (present? (get spec :label)) (> (js-length (as-string (get spec :label) "")) 0))
+                               (as-string (get spec :label))
+                             id)
                     :kind (str-lower (as-string (and spec (get spec :kind)) "virtual"))
                     :tool (as-string (and spec (get spec :tool)) "generic")
                     :has_model (if (and (present? spec) (not (undefined? (get spec :has_model))))
@@ -577,6 +583,25 @@
             (js-call bmap :delete k)
             t)
         false)))
+
+  (defun get-active-backend (store)
+    (let* ((aid (as-string (get store :active_backend) "virtual-default"))
+           (found (get-backend store aid)))
+      (if (present? found) found (get-backend store "virtual-default"))))
+
+  (defun set-active-backend (store backend-id)
+    (let* ((id (as-string backend-id ""))
+           (found (get-backend store id)))
+      (if (not (present? found))
+          nil
+        (progn
+          (put store :active_backend id)
+          (let ((kind (str-lower (as-string (get found :kind) "virtual"))))
+            (when (or (= kind "virtual") (= kind "mcp") (= kind "external"))
+              (put store :mode kind)))
+          (when (and (= (get store :mode) "virtual") (present? (get found :preset)))
+            (put store :preset (str-lower (as-string (get found :preset) "smart"))))
+          found))))
 
   (defun add-route (store spec)
     (let* ((routes (get store :routes))
@@ -703,7 +728,8 @@
         (let ((def-be (get-backend store "virtual-default")))
           (js-call (get store :backends) :clear)
           (when (present? def-be)
-            (js-call (get store :backends) :set "virtual-default" def-be))))
+            (js-call (get store :backends) :set "virtual-default" def-be))
+          (put store :active_backend "virtual-default")))
       (unless keep-routes
         (put store :routes (js-array)))
       (put store :global_fault nil)
@@ -733,27 +759,41 @@
     t)
 
   (defun status-snapshot (store)
-    (js-object
-      :ok t
-      :mode (get store :mode)
-      :preset (get store :preset)
-      :base_url (get store :base_url)
-      :uptime_ms (- (now-ms) (get store :started_at))
-      :requests_count (js-length (get store :requests))
-      :step_counter (get store :step_counter)
-      :queue_length (js-length (get store :queue))
-      :rules_count (js-length (get store :rules))
-      :backends_count (get (get store :backends) :size)
-      :routes_count (js-length (get store :routes))
-      :pending_count (get (get store :pending) :size)
-      :pending_ids (Array/from (js-call (get store :pending) :keys))
-      :global_fault (get store :global_fault)
-      :expected_api_key_set (> (js-length (get store :expected_api_key)) 0)
-      :driver_cmd (get store :driver_cmd)
-      :driver_url (get store :driver_url)
-      :drivers (list-drivers store)
-      :backends (list-backends store)
-      :routes (list-routes store)))
+    (let* ((base (let ((u (as-string (get store :base_url) "")))
+                   (if (> (js-length u) 0) u "http://127.0.0.1:8787")))
+           (active (get-active-backend store)))
+      (js-object
+        :ok t
+        :mode (get store :mode)
+        :preset (get store :preset)
+        :active_backend (get store :active_backend)
+        :active_backend_info active
+        :config_path (get store :config_path)
+        :base_url (get store :base_url)
+        :endpoints (js-object
+                     :openai_chat (str base "/v1/chat/completions")
+                     :openai_responses (str base "/v1/responses")
+                     :anthropic_messages (str base "/v1/messages")
+                     :gemini_generate (str base "/v1beta/models/{model}:generateContent")
+                     :deepseek_chat (str base "/deepseek/v1/chat/completions")
+                     :mcp_http (str base "/mcp")
+                     :ui (str base "/__fake/ui"))
+        :uptime_ms (- (now-ms) (get store :started_at))
+        :requests_count (js-length (get store :requests))
+        :step_counter (get store :step_counter)
+        :queue_length (js-length (get store :queue))
+        :rules_count (js-length (get store :rules))
+        :backends_count (get (get store :backends) :size)
+        :routes_count (js-length (get store :routes))
+        :pending_count (get (get store :pending) :size)
+        :pending_ids (Array/from (js-call (get store :pending) :keys))
+        :global_fault (get store :global_fault)
+        :expected_api_key_set (> (js-length (get store :expected_api_key)) 0)
+        :driver_cmd (get store :driver_cmd)
+        :driver_url (get store :driver_url)
+        :drivers (list-drivers store)
+        :backends (list-backends store)
+        :routes (list-routes store))))
 
   (export create-store next-step-counts record-request list-requests get-request
           cache-lookup-and-update enqueue-item dequeue-item clear-queue
@@ -761,5 +801,6 @@
           list-pending hold-request wait-pending resolve-pending
           register-driver list-drivers unregister-driver
           register-backend get-backend list-backends unregister-backend
+          get-active-backend set-active-backend
           add-route list-routes clear-routes set-preset
           load-scenario-object export-scenario close-store reset-store status-snapshot))

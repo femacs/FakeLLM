@@ -1,0 +1,205 @@
+(module fakellm.controller.darwin-main
+  (import "node:readline" createInterface)
+  (import "../util.eli" truthy? present? as-string str-trim safe-json-parse)
+  (import "../config.eli" default-config-path read-config-file write-config-file)
+  (import "../service/darwin.eli" darwin-service-status darwin-service-start
+          darwin-service-stop darwin-service-restart)
+
+  (defun emit-json (obj)
+    (js-call (get globalThis.process :stdout) :write (str (JSON/stringify obj) "\n")))
+
+  (defun project-backends (list active-id)
+    (if (not (Array/isArray list))
+        (js-array)
+      (let* ((has-custom-virtual
+               (js-call list :some
+                 (lambda (b)
+                   (and (= (as-string (get b :kind) "virtual") "virtual")
+                        (not (= (as-string (get b :id) "") "virtual-default"))))))
+             (filtered
+               (js-call list :filter
+                 (lambda (b)
+                   (let ((id (as-string (get b :id) "")))
+                     (or (not (= id "virtual-default"))
+                         (not has-custom-virtual)
+                         (= active-id "virtual-default"))))))
+             (externals
+               (js-call filtered :filter
+                 (lambda (b) (not (= (as-string (get b :kind) "virtual") "virtual")))))
+             (virtuals
+               (js-call filtered :filter
+                 (lambda (b) (= (as-string (get b :kind) "virtual") "virtual"))))
+             (ordered (js-call externals :concat virtuals)))
+        (js-call ordered :map
+          (lambda (b)
+            (let ((id (as-string (get b :id) "")))
+              (js-object
+                :id id
+                :label (as-string (or (get b :label) id) id)
+                :kind (as-string (get b :kind) "virtual")
+                :tool (as-string (get b :tool) "generic")
+                :model (as-string (get b :model) "")
+                :effort (as-string (get b :reasoning_effort) "inherit")
+                :preset (as-string (get b :preset) "")
+                :notes (as-string (get b :notes) "")
+                :active (= id active-id))))))))
+
+  (defasync build-status-payload (config-path &rest __opt)
+    (let* ((err-msg (if (undefined? (aref __opt 0)) nil (aref __opt 0)))
+           (st (await (darwin-service-status config-path)))
+           (installed (truthy? (get st :installed)))
+           (launch (get st :launch))
+           (loaded (and (present? launch) (truthy? (get launch :loaded))))
+           (health (get st :health))
+           (healthy (and (present? health) (truthy? (get health :ok))))
+           (data (if healthy (get health :data) nil))
+           (cfg (get st :config))
+           (port (get st :port))
+           (base-url (as-string (get st :base_url) (str "http://127.0.0.1:" port)))
+           (active-id (cond
+                        ((and (present? data) (present? (get data :active_backend))) (as-string (get data :active_backend)))
+                        ((and (present? cfg) (present? (get cfg :active_backend))) (as-string (get cfg :active_backend)))
+                        (t "virtual-default")))
+           (raw-bes (cond
+                      ((and (present? data) (Array/isArray (get data :backends))) (get data :backends))
+                      ((and (present? cfg) (Array/isArray (get cfg :backends))) (get cfg :backends))
+                      (t (js-array))))
+           (backends (project-backends raw-bes active-id))
+           (active-entry (js-call backends :find (lambda (b) (truthy? (get b :active)))))
+           (active-label (if (present? active-entry) (as-string (get active-entry :label) active-id) active-id))
+           (reqs (if (and (present? data) (= (value-type (get data :requests_count)) "number")) (get data :requests_count) 0))
+           (state (cond
+                    ((present? err-msg) "error")
+                    (healthy "running")
+                    ((not installed) "uninstalled")
+                    (loaded "starting")
+                    (t "stopped")))
+           (label (cond
+                    ((= state "running") (str "运行中 :" port))
+                    ((= state "starting") "启动中")
+                    ((= state "uninstalled") "未安装服务")
+                    ((= state "error") "异常")
+                    (t "已停止")))
+           (detail (cond
+                     ((present? err-msg) (as-string err-msg "操作失败"))
+                     ((= state "running") (str active-label " · " reqs " 次请求"))
+                     ((= state "uninstalled") "运行 fakellm service install 安装")
+                     (t (str "默认后端：" active-label)))))
+      (js-object
+        :type "status"
+        :state state
+        :label label
+        :detail detail
+        :port port
+        :base_url base-url
+        :config_path config-path
+        :active_backend active-id
+        :active_label active-label
+        :requests_count reqs
+        :can_start (and installed (not healthy))
+        :can_stop (or healthy loaded)
+        :backends backends)))
+
+  (defasync post-admin (base-url path body)
+    (let* ((controller (new globalThis.AbortController))
+           (timer (globalThis.setTimeout (lambda () (js-call controller :abort)) 5000)))
+      (try
+        (let* ((resp (await (globalThis.fetch (str base-url path)
+                              (js-object
+                                :method "POST"
+                                :headers (js-object "Content-Type" "application/json")
+                                :body (JSON/stringify (or body (js-object)))
+                                :signal (get controller :signal)))))
+               (data (await (js-call resp :json))))
+          (js-object :ok (truthy? (get resp :ok)) :status (get resp :status) :data data))
+        (catch err
+          (js-object :ok false :error (as-string (or (get err :message) (str err)) "request failed")))
+        (finally
+          (globalThis.clearTimeout timer)))))
+
+  (defun start-controller (config-path)
+    (let ((busy false))
+      (let* ((refresh (async (&rest __opt)
+                        (let ((err-msg (if (undefined? (aref __opt 0)) nil (aref __opt 0))))
+                          (try
+                            (let ((payload (await (build-status-payload config-path err-msg))))
+                              (emit-json payload))
+                            (catch err
+                              (emit-json
+                                (js-object
+                                  :type "status"
+                                  :state "error"
+                                  :label "控制器异常"
+                                  :detail (as-string (or (get err :message) (str err)) "status failed")
+                                  :port 8787
+                                  :base_url "http://127.0.0.1:8787"
+                                  :active_backend ""
+                                  :can_start false
+                                  :can_stop false
+                                  :backends (js-array))))))))
+             (handle-action (async (msg)
+                              (unless busy
+                                (setq busy t)
+                                (let ((act (as-string (get msg :action) "")))
+                                  (try
+                                    (cond
+                                      ((= act "refresh")
+                                       (await (funcall refresh)))
+                                      ((= act "start")
+                                       (await (darwin-service-start))
+                                       (await (funcall refresh)))
+                                      ((= act "stop")
+                                       (await (darwin-service-stop))
+                                       (await (funcall refresh)))
+                                      ((= act "restart")
+                                       (await (darwin-service-restart))
+                                       (await (funcall refresh)))
+                                      ((= act "reload")
+                                       (let* ((st (await (darwin-service-status config-path)))
+                                              (res (await (post-admin (get st :base_url) "/__fake/reload-config" (js-object)))))
+                                         (if (truthy? (get res :ok))
+                                             (await (funcall refresh))
+                                           (await (funcall refresh (or (get res :error) (get (get res :data) :error) "重载失败"))))))
+                                      ((= act "switch")
+                                       (let* ((bid (as-string (get msg :backend_id) ""))
+                                              (st (await (darwin-service-status config-path)))
+                                              (healthy (and (present? (get st :health)) (truthy? (get (get st :health) :ok)))))
+                                         (if healthy
+                                             (let ((res (await (post-admin (get st :base_url) "/__fake/active-backend"
+                                                                 (js-object :backend_id bid :persist t)))))
+                                               (if (truthy? (get res :ok))
+                                                   (await (funcall refresh))
+                                                 (await (funcall refresh (or (get res :error) (get (get res :data) :error) "切换失败")))))
+                                           (let ((cfg (await (read-config-file config-path))))
+                                             (put cfg :active_backend bid)
+                                             (await (write-config-file config-path cfg))
+                                             (await (funcall refresh))))))
+                                      (t (await (funcall refresh))))
+                                    (catch err
+                                      (await (funcall refresh (as-string (or (get err :message) (str err)) "action failed"))))
+                                    (finally
+                                      (setq busy false))))))))
+        (let ((timer (globalThis.setInterval
+                       (lambda ()
+                         (unless busy
+                           (js-call (funcall refresh) :catch (lambda (_e) nil))))
+                       3000))
+              (rl (createInterface (js-object :input (get globalThis.process :stdin) :terminal false))))
+          (js-call rl :on "line"
+            (lambda (line)
+              (let ((parsed (safe-json-parse (str-trim line) nil)))
+                (when (present? parsed)
+                  (js-call (funcall handle-action parsed) :catch (lambda (_e) nil))))))
+          (js-call rl :on "close"
+            (lambda ()
+              (globalThis.clearInterval timer)
+              (js-call globalThis.process :exit 0)))
+          (js-call (funcall refresh) :catch (lambda (_e) nil))))))
+
+  (let* ((argv (js-call (get globalThis.process :argv) :slice 2))
+         (cfg-path (if (and (> (js-length argv) 0) (present? (aref argv 0)))
+                       (as-string (aref argv 0))
+                     (default-config-path))))
+    (start-controller cfg-path))
+
+  (export build-status-payload start-controller))

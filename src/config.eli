@@ -1,0 +1,139 @@
+(module fakellm.config
+  (import "node:fs/promises" mkdir readFile writeFile rename chmod)
+  (import "node:path" dirname resolve join)
+  (import "node:os" homedir)
+  (import "node:crypto" randomBytes)
+  (import "./util.eli" truthy? present? as-string str-lower safe-json-parse)
+  (import "./store.eli" register-backend get-backend add-route clear-routes set-preset set-active-backend)
+
+  (defun default-config-path ()
+    (let ((env-path (get (get globalThis.process :env) "FAKELLM_CONFIG")))
+      (if (and (present? env-path) (> (js-length (as-string env-path "")) 0))
+          (resolve (as-string env-path ""))
+        (join (homedir) ".config" "fakellm" "config.json"))))
+
+  (defun make-default-config-object ()
+    (js-object
+      :host "127.0.0.1"
+      :port 8787
+      :mode "virtual"
+      :preset "smart"
+      :active_backend "virtual-smart"
+      :hold_timeout_ms 150000
+      :backends (js-array
+                  (js-object
+                    :id "virtual-smart"
+                    :label "Zero-AI Smart"
+                    :kind "virtual"
+                    :tool "builtin"
+                    :has_model false
+                    :preset "smart"
+                    :notes "Built-in programmatic simulator (math, schema JSON, tool synthesis, markdown).")
+                  (js-object
+                    :id "virtual-coder"
+                    :label "Zero-AI Coder"
+                    :kind "virtual"
+                    :tool "builtin"
+                    :has_model false
+                    :preset "coder"
+                    :notes "Code-first fenced snippets across multiple languages.")
+                  (js-object
+                    :id "virtual-reviewer"
+                    :label "Zero-AI Reviewer"
+                    :kind "virtual"
+                    :tool "builtin"
+                    :has_model false
+                    :preset "reviewer"
+                    :notes "Structured code review template output."))
+      :routes (js-array)))
+
+  (defasync read-config-file (path)
+    (let* ((raw (await (readFile path "utf8")))
+           (obj (safe-json-parse raw nil)))
+      (unless (and (present? obj) (= (value-type obj) "object"))
+        (throw (new globalThis.Error (str "Invalid FakeLLM config JSON: " path))))
+      obj))
+
+  (defasync write-config-file (path obj)
+    (let* ((target (resolve path))
+           (dir (dirname target))
+           (tmp (str target ".tmp." (js-call (randomBytes 6) :toString "hex"))))
+      (await (mkdir dir (js-object :recursive t :mode 448)))
+      (await (writeFile tmp (str (JSON/stringify obj nil 2) "\n") (js-object :encoding "utf8" :mode 384)))
+      (await (chmod tmp 384))
+      (await (rename tmp target))
+      target))
+
+  (defasync ensure-default-config (path)
+    (try
+      (await (read-config-file path))
+      (catch err
+        (if (and (present? err) (= (get err :code) "ENOENT"))
+            (let ((def (make-default-config-object)))
+              (await (write-config-file path def))
+              def)
+          (throw err)))))
+
+  (defun apply-config-to-store (store obj config-path &rest __opt)
+    (let ((replace-p (if (undefined? (aref __opt 0)) t (truthy? (aref __opt 0)))))
+      (put store :config_path (if (present? config-path) (resolve (as-string config-path "")) nil))
+      (when replace-p
+        (let ((def-be (get-backend store "virtual-default")))
+          (js-call (get store :backends) :clear)
+          (when (present? def-be)
+            (js-call (get store :backends) :set "virtual-default" def-be)))
+        (clear-routes store))
+      (when (present? (get obj :mode))
+        (put store :mode (str-lower (as-string (get obj :mode) "virtual"))))
+      (when (present? (get obj :preset))
+        (set-preset store (get obj :preset)))
+      (when (present? (get obj :api_key))
+        (put store :expected_api_key (as-string (get obj :api_key) "")))
+      (when (and (= (value-type (get obj :hold_timeout_ms)) "number") (> (get obj :hold_timeout_ms) 0))
+        (put store :hold_timeout_ms (get obj :hold_timeout_ms)))
+      (when (and (= (value-type (get obj :latency_ms)) "number") (>= (get obj :latency_ms) 0))
+        (put store :default_latency_ms (get obj :latency_ms)))
+      (when (and (= (value-type (get obj :chunk_delay_ms)) "number") (>= (get obj :chunk_delay_ms) 0))
+        (put store :default_chunk_delay_ms (get obj :chunk_delay_ms)))
+      (when (Array/isArray (get obj :backends))
+        (let ((bes (get obj :backends))
+              (bi 0))
+          (while (< bi (js-length bes))
+            (register-backend store (aref bes bi))
+            (setq bi (1+ bi)))))
+      (when (Array/isArray (get obj :routes))
+        (let ((rts (get obj :routes))
+              (ri 0))
+          (while (< ri (js-length rts))
+            (add-route store (aref rts ri))
+            (setq ri (1+ ri)))))
+      (when (present? (get obj :active_backend))
+        (let ((ab (as-string (get obj :active_backend) "")))
+          (when (and (> (js-length ab) 0) (present? (get-backend store ab)))
+            (set-active-backend store ab))))
+      store))
+
+  (defasync persist-active-backend (store backend-id)
+    (let ((cfg-path (get store :config_path)))
+      (if (or (not (present? cfg-path)) (= (js-length (as-string cfg-path "")) 0))
+          false
+        (try
+          (let ((obj (await (read-config-file cfg-path))))
+            (put obj :active_backend (as-string backend-id ""))
+            (put obj :mode (get store :mode))
+            (put obj :preset (get store :preset))
+            (await (write-config-file cfg-path obj))
+            t)
+          (catch _e false)))))
+
+  (defasync reload-config-from-disk (store)
+    (let ((cfg-path (get store :config_path)))
+      (unless (and (present? cfg-path) (> (js-length (as-string cfg-path "")) 0))
+        (throw (new globalThis.Error "No config_path configured on this FakeLLM instance")))
+      (let ((obj (await (read-config-file cfg-path))))
+        (apply-config-to-store store obj cfg-path t)
+        obj)))
+
+  (export default-config-path make-default-config-object read-config-file
+          write-config-file ensure-default-config apply-config-to-store
+          persist-active-backend reload-config-from-disk))

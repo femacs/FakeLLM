@@ -4,8 +4,10 @@
           read-body write-json)
   (import "./store.eli" status-snapshot list-requests get-request list-pending
           wait-pending resolve-pending enqueue-item add-rule set-global-fault
-          register-driver register-backend list-backends add-route list-routes set-preset
+          register-driver register-backend list-backends get-active-backend set-active-backend
+          add-route list-routes set-preset
           load-scenario-object export-scenario reset-store)
+  (import "./config.eli" persist-active-backend)
   (import "./virtual.eli" VALID_PRESETS valid-preset? normalize-preset)
 
   (defconst MCP_PROTOCOL_VERSION "2025-03-26")
@@ -148,6 +150,16 @@
       (js-object :name "fakellm_list_backends"
         :description "List all registered bridge backend profiles."
         :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_get_active_backend"
+        :description "Return the currently active default backend, all available backends, mode, preset, and simulated API endpoints."
+        :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_switch_backend"
+        :description "Switch the active default backend used by all simulated provider endpoints (optionally persisting to config file)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :backend_id (js-object :type "string")
+                                     :persist (js-object :type "boolean"))
+                       :required (js-array "backend_id")))
       (js-object :name "fakellm_set_route"
         :description "Add a frontend-to-backend route rule with optional model/effort/context/preset overrides."
         :inputSchema (js-object :type "object"
@@ -234,6 +246,33 @@
          (tool-result (register-backend store a)))
         ((= name "fakellm_list_backends")
          (tool-result (list-backends store)))
+        ((= name "fakellm_get_active_backend")
+         (let ((snap (status-snapshot store)))
+           (tool-result
+             (js-object
+               :active_backend (get snap :active_backend)
+               :active (get-active-backend store)
+               :mode (get snap :mode)
+               :preset (get snap :preset)
+               :backends (get snap :backends)
+               :endpoints (get snap :endpoints)))))
+        ((= name "fakellm_switch_backend")
+         (let* ((bid (as-string (or (get a :backend_id) (get a :backend)) ""))
+                (persist-p (if (undefined? (get a :persist)) t (truthy? (get a :persist))))
+                (updated (set-active-backend store bid)))
+           (if (not (present? updated))
+               (tool-result
+                 (js-object :ok false
+                   :error (str "Unknown backend_id: " bid)
+                   :available (js-call (list-backends store) :map (lambda (b) (get b :id))))
+                 t)
+             (let ((persisted (if persist-p (await (persist-active-backend store bid)) false)))
+               (tool-result
+                 (js-object :ok t
+                   :active_backend bid
+                   :active updated
+                   :persisted persisted
+                   :status (status-snapshot store)))))))
         ((= name "fakellm_set_route")
          (tool-result (add-route store a)))
         ((= name "fakellm_list_routes")
