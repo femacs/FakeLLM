@@ -1,0 +1,5 @@
+dist/
+node_modules/
+.eliscript-cache/
+*.log
+.DS_Store

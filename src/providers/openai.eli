@@ -1,0 +1,464 @@
+(module fakellm.providers.openai
+  (import "../util.eli" truthy? present? as-string str-lower new-id now-sec
+          sleep-ms chunk-string write-json start-sse write-sse-data
+          write-sse-event destroy-stream-socket extract-api-key)
+  (import "../types.eli" make-canonical-request resolve-usage)
+
+  (defun error-meta (status)
+    (cond
+      ((= status 400) (js-object :type "invalid_request_error" :code "bad_request"))
+      ((= status 401) (js-object :type "authentication_error" :code "invalid_api_key"))
+      ((= status 403) (js-object :type "permission_error" :code "insufficient_permissions"))
+      ((= status 404) (js-object :type "invalid_request_error" :code "model_not_found"))
+      ((= status 413) (js-object :type "invalid_request_error" :code "context_length_exceeded"))
+      ((= status 429) (js-object :type "rate_limit_error" :code "rate_limit_exceeded"))
+      ((= status 502) (js-object :type "server_error" :code "bad_gateway"))
+      ((= status 503) (js-object :type "server_error" :code "service_unavailable"))
+      (t (js-object :type "server_error" :code "internal_server_error"))))
+
+  (defun write-openai-error (res fault)
+    (let* ((status (if (= (value-type (get fault :status)) "number") (get fault :status) 500))
+           (meta (error-meta status))
+           (err-type (or (get fault :type) (get meta :type)))
+           (err-code (or (get fault :code) (get meta :code)))
+           (msg (as-string (get fault :message) (str "Simulated OpenAI HTTP " status " error")))
+           (extra (js-object)))
+      (when (present? (get fault :retry_after))
+        (put extra "Retry-After" (str (get fault :retry_after))))
+      (when (and (= status 429) (not (present? (get fault :retry_after))))
+        (put extra "Retry-After" "1"))
+      (write-json res status
+        (js-object
+          :error (js-object
+                   :message msg
+                   :type err-type
+                   :param nil
+                   :code err-code))
+        extra)))
+
+  (defun extract-chat-content (content)
+    (let ((texts (js-array))
+          (images (js-array)))
+      (cond
+        ((= (value-type content) "string")
+         (js-call texts :push content))
+        ((Array/isArray content)
+         (let ((i 0))
+           (while (< i (js-length content))
+             (let* ((part (aref content i))
+                    (ptype (as-string (get part :type) "")))
+               (cond
+                 ((or (= ptype "text") (= ptype "input_text") (= ptype "output_text"))
+                  (js-call texts :push (as-string (get part :text) "")))
+                 ((or (= ptype "image_url") (= ptype "input_image"))
+                  (let* ((iu (get part :image_url))
+                         (url (if (= (value-type iu) "string") iu (as-string (get iu :url) ""))))
+                    (js-call images :push (js-object :url url))))))
+             (setq i (1+ i))))))
+      (js-object :text (js-call texts :join "\n") :images images)))
+
+  (defun parse-chat-request (body headers query path &rest __opt)
+    (let* ((provider (if (undefined? (aref __opt 0)) "openai" (as-string (aref __opt 0) "openai")))
+           (raw-msgs (if (Array/isArray (get body :messages)) (get body :messages) (js-array)))
+           (raw-tools (if (Array/isArray (get body :tools)) (get body :tools) (js-array)))
+           (sys-parts (js-array))
+           (msgs (js-array))
+           (tools (js-array))
+           (i 0))
+      (while (< i (js-length raw-msgs))
+        (let* ((m (aref raw-msgs i))
+               (role (str-lower (as-string (get m :role) "user")))
+               (parsed (extract-chat-content (get m :content))))
+          (when (or (= role "system") (= role "developer"))
+            (js-call sys-parts :push (get parsed :text)))
+          (js-call msgs :push
+            (js-object
+              :role role
+              :text (get parsed :text)
+              :thinking (as-string (get m :reasoning_content) "")
+              :signature ""
+              :tool_calls (if (Array/isArray (get m :tool_calls)) (get m :tool_calls) (js-array))
+              :tool_call_id (if (present? (get m :tool_call_id)) (as-string (get m :tool_call_id)) nil)
+              :images (get parsed :images))))
+        (setq i (1+ i)))
+      (setq i 0)
+      (while (< i (js-length raw-tools))
+        (let* ((tl (aref raw-tools i))
+               (fn-obj (get tl :function)))
+          (js-call tools :push
+            (js-object
+              :name (if (present? fn-obj) (as-string (get fn-obj :name) "") (as-string (get tl :name) ""))
+              :description (if (present? fn-obj) (as-string (get fn-obj :description) "") (as-string (get tl :description) ""))
+              :parameters (if (present? fn-obj) (or (get fn-obj :parameters) (js-object)) (or (get tl :parameters) (js-object))))))
+        (setq i (1+ i)))
+      (make-canonical-request
+        (js-object
+          :provider provider
+          :protocol "openai-chat"
+          :method "POST"
+          :path path
+          :model (as-string (get body :model) "gpt-4.1")
+          :stream (truthy? (get body :stream))
+          :api_key_value (extract-api-key headers query)
+          :system (js-call sys-parts :join "\n\n")
+          :messages msgs
+          :tools tools
+          :reasoning_effort (if (present? (get body :reasoning_effort)) (get body :reasoning_effort) nil)
+          :max_tokens (or (get body :max_completion_tokens) (get body :max_tokens))
+          :temperature (get body :temperature)
+          :raw_headers headers
+          :raw_body body))))
+
+  (defasync write-chat-response (res req plan cached-tokens &rest __opt)
+    (let* ((provider-opts (if (and (present? (aref __opt 0)) (= (value-type (aref __opt 0)) "object"))
+                              (aref __opt 0)
+                            (js-object)))
+           (deepseek-mode (truthy? (get provider-opts :deepseek)))
+           (fault (get plan :fault))
+           (delay-ms (or (and (present? fault) (get fault :delay_ms)) (get plan :ttft_delay_ms) 0)))
+      (when (> delay-ms 0)
+        (await (sleep-ms delay-ms)))
+      (if (and (present? fault) (>= (get fault :status) 400))
+          (write-openai-error res fault)
+        (let* ((id (new-id "chatcmpl"))
+               (created (now-sec))
+               (model (get req :model))
+               (usage (resolve-usage req plan cached-tokens))
+               (tcs (get plan :tool_calls))
+               (has-tools (> (js-length tcs) 0))
+               (finish (if has-tools "tool_calls" (as-string (get plan :finish_reason) "stop")))
+               (reasoning (as-string (get plan :thinking) ""))
+               (text (as-string (get plan :text) ""))
+               (usage-obj (js-object
+                            :prompt_tokens (get usage :input_tokens)
+                            :completion_tokens (get usage :output_tokens)
+                            :total_tokens (get usage :total_tokens)
+                            :prompt_tokens_details (js-object :cached_tokens (get usage :cache_read_tokens))
+                            :completion_tokens_details (js-object :reasoning_tokens (get usage :reasoning_tokens)))))
+          (when deepseek-mode
+            (put usage-obj :prompt_cache_hit_tokens (get usage :cache_read_tokens))
+            (put usage-obj :prompt_cache_miss_tokens (Math/max 0 (- (get usage :input_tokens) (get usage :cache_read_tokens)))))
+          (if (not (truthy? (get req :stream)))
+              (let ((msg (js-object :role "assistant" :content (if (and (= (js-length text) 0) has-tools) nil text))))
+                (when (> (js-length reasoning) 0)
+                  (put msg :reasoning_content reasoning))
+                (when has-tools
+                  (let ((fmt-tcs (js-array))
+                        (i 0))
+                    (while (< i (js-length tcs))
+                      (let ((tc (aref tcs i)))
+                        (js-call fmt-tcs :push
+                          (js-object
+                            :id (get tc :id)
+                            :type "function"
+                            :function (js-object
+                                        :name (get tc :name)
+                                        :arguments (if (truthy? (get tc :invalid_json)) "{broken" (get tc :arguments_json))))))
+                      (setq i (1+ i)))
+                    (put msg :tool_calls fmt-tcs)))
+                (let ((resp (js-object
+                              :id id
+                              :object "chat.completion"
+                              :created created
+                              :model model
+                              :choices (js-array (js-object :index 0 :message msg :finish_reason finish))
+                              :usage usage-obj)))
+                  (when deepseek-mode
+                    (put resp :system_fingerprint "fp_fakellm_deepseek"))
+                  (write-json res 200 resp)))
+            (let* ((chunk-size (or (get plan :chunk_size) 16))
+                   (chunk-delay (or (get plan :chunk_delay_ms) 0))
+                   (stream-fault (if (present? fault) (get fault :stream_fault) nil))
+                   (drop-after (if (present? fault) (or (get fault :drop_after_chunks) 1) 1))
+                   (sent-chunks 0))
+              (start-sse res)
+              (let ((make-chunk (lambda (delta fr)
+                                  (let ((c (js-object
+                                             :id id
+                                             :object "chat.completion.chunk"
+                                             :created created
+                                             :model model
+                                             :choices (js-array (js-object :index 0 :delta delta :finish_reason fr)))))
+                                    (when deepseek-mode
+                                      (put c :system_fingerprint "fp_fakellm_deepseek"))
+                                    c))))
+                (write-sse-data res (funcall make-chunk (js-object :role "assistant") nil))
+                (setq sent-chunks (1+ sent-chunks))
+                (let ((aborted false))
+                  (when (and (not aborted) (> (js-length reasoning) 0))
+                    (let ((parts (chunk-string reasoning chunk-size))
+                          (i 0))
+                      (while (and (not aborted) (< i (js-length parts)))
+                        (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                          (await (sleep-ms 10))
+                          (destroy-stream-socket res)
+                          (setq aborted t))
+                        (unless aborted
+                          (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                          (write-sse-data res (funcall make-chunk (js-object :reasoning_content (aref parts i)) nil))
+                          (setq sent-chunks (1+ sent-chunks)))
+                        (setq i (1+ i)))))
+                  (when (and (not aborted) (= stream-fault "malformed-json"))
+                    (js-call res :write "data: {broken_json\n\n")
+                    (js-call res :end)
+                    (setq aborted t))
+                  (when (and (not aborted) (= stream-fault "sse-error"))
+                    (write-sse-data res (js-object :error (js-object :message (as-string (get fault :message) "Mid-stream SSE error") :type "server_error")))
+                    (js-call res :end)
+                    (setq aborted t))
+                  (when (and (not aborted) (> (js-length text) 0))
+                    (let ((parts (chunk-string text chunk-size))
+                          (i 0))
+                      (while (and (not aborted) (< i (js-length parts)))
+                        (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                          (await (sleep-ms 10))
+                          (destroy-stream-socket res)
+                          (setq aborted t))
+                        (unless aborted
+                          (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                          (write-sse-data res (funcall make-chunk (js-object :content (aref parts i)) nil))
+                          (setq sent-chunks (1+ sent-chunks)))
+                        (setq i (1+ i)))))
+                  (when (and (not aborted) has-tools)
+                    (let ((ti 0))
+                      (while (and (not aborted) (< ti (js-length tcs)))
+                        (let* ((tc (aref tcs ti))
+                               (arg-str (if (truthy? (get tc :invalid_json)) "{broken" (get tc :arguments_json)))
+                               (arg-parts (chunk-string arg-str (Math/max 16 chunk-size)))
+                               (pi 0))
+                          (write-sse-data res
+                            (funcall make-chunk
+                              (js-object :tool_calls (js-array
+                                                       (js-object :index ti :id (get tc :id) :type "function"
+                                                         :function (js-object :name (get tc :name) :arguments ""))))
+                              nil))
+                          (setq sent-chunks (1+ sent-chunks))
+                          (while (and (not aborted) (< pi (js-length arg-parts)))
+                            (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                              (await (sleep-ms 10))
+                              (destroy-stream-socket res)
+                              (setq aborted t))
+                            (unless aborted
+                              (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                              (write-sse-data res
+                                (funcall make-chunk
+                                  (js-object :tool_calls (js-array
+                                                           (js-object :index ti
+                                                             :function (js-object :arguments (aref arg-parts pi)))))
+                                  nil))
+                              (setq sent-chunks (1+ sent-chunks)))
+                            (setq pi (1+ pi))))
+                        (setq ti (1+ ti)))))
+                  (unless aborted
+                    (when (and (= stream-fault "mid-stream-drop"))
+                      (destroy-stream-socket res)
+                      (setq aborted t)))
+                  (unless aborted
+                    (write-sse-data res (funcall make-chunk (js-object) finish))
+                    (write-sse-data res (js-object :id id :object "chat.completion.chunk" :created created :model model :choices (js-array) :usage usage-obj))
+                    (write-sse-data res "[DONE]")
+                    (js-call res :end))))))))))
+
+  (defun parse-responses-request (body headers query path)
+    (let* ((raw-input (get body :input))
+           (instructions (as-string (get body :instructions) ""))
+           (raw-tools (if (Array/isArray (get body :tools)) (get body :tools) (js-array)))
+           (sys-parts (js-array))
+           (msgs (js-array))
+           (tools (js-array))
+           (reasoning-obj (get body :reasoning))
+           (effort (if (and (present? reasoning-obj) (present? (get reasoning-obj :effort)))
+                       (as-string (get reasoning-obj :effort))
+                     nil)))
+      (when (> (js-length instructions) 0)
+        (js-call sys-parts :push instructions))
+      (cond
+        ((= (value-type raw-input) "string")
+         (js-call msgs :push (js-object :role "user" :text raw-input :thinking "" :signature "" :tool_calls (js-array) :images (js-array))))
+        ((Array/isArray raw-input)
+         (let ((i 0))
+           (while (< i (js-length raw-input))
+             (let* ((item (aref raw-input i))
+                    (itype (as-string (get item :type) "")))
+               (cond
+                 ((= itype "function_call")
+                  (js-call msgs :push
+                    (js-object
+                      :role "assistant"
+                      :text ""
+                      :thinking ""
+                      :signature ""
+                      :tool_calls (js-array (js-object :id (or (get item :call_id) (get item :id)) :name (get item :name) :arguments (get item :arguments)))
+                      :images (js-array))))
+                 ((= itype "function_call_output")
+                  (let ((parsed (extract-chat-content (get item :output))))
+                    (js-call msgs :push
+                      (js-object
+                        :role "tool"
+                        :text (get parsed :text)
+                        :thinking ""
+                        :signature ""
+                        :tool_calls (js-array)
+                        :tool_call_id (as-string (get item :call_id) "")
+                        :images (get parsed :images)))))
+                 (t
+                  (let* ((role (str-lower (as-string (get item :role) "user")))
+                         (parsed (extract-chat-content (get item :content))))
+                    (when (or (= role "system") (= role "developer"))
+                      (js-call sys-parts :push (get parsed :text)))
+                    (js-call msgs :push
+                      (js-object
+                        :role role
+                        :text (get parsed :text)
+                        :thinking ""
+                        :signature ""
+                        :tool_calls (js-array)
+                        :images (get parsed :images)))))))
+             (setq i (1+ i))))))
+      (let ((i 0))
+        (while (< i (js-length raw-tools))
+          (let ((tl (aref raw-tools i)))
+            (js-call tools :push
+              (js-object
+                :name (as-string (get tl :name) "")
+                :description (as-string (get tl :description) "")
+                :parameters (or (get tl :parameters) (js-object)))))
+          (setq i (1+ i))))
+      (make-canonical-request
+        (js-object
+          :provider "openai-responses"
+          :protocol "openai-responses"
+          :method "POST"
+          :path path
+          :model (as-string (get body :model) "gpt-5")
+          :stream (if (undefined? (get body :stream)) false (truthy? (get body :stream)))
+          :api_key_value (extract-api-key headers query)
+          :system (js-call sys-parts :join "\n\n")
+          :messages msgs
+          :tools tools
+          :reasoning_effort effort
+          :max_tokens (get body :max_output_tokens)
+          :temperature (get body :temperature)
+          :raw_headers headers
+          :raw_body body))))
+
+  (defasync write-responses-response (res req plan cached-tokens)
+    (let* ((fault (get plan :fault))
+           (delay-ms (or (and (present? fault) (get fault :delay_ms)) (get plan :ttft_delay_ms) 0)))
+      (when (> delay-ms 0)
+        (await (sleep-ms delay-ms)))
+      (if (and (present? fault) (>= (get fault :status) 400))
+          (write-openai-error res fault)
+        (let* ((resp-id (new-id "resp"))
+               (model (get req :model))
+               (usage (resolve-usage req plan cached-tokens))
+               (tcs (get plan :tool_calls))
+               (reasoning (as-string (get plan :thinking) ""))
+               (text (as-string (get plan :text) ""))
+               (usage-obj (js-object
+                            :input_tokens (get usage :input_tokens)
+                            :output_tokens (get usage :output_tokens)
+                            :total_tokens (get usage :total_tokens)
+                            :input_tokens_details (js-object :cached_tokens (get usage :cache_read_tokens))
+                            :output_tokens_details (js-object :reasoning_tokens (get usage :reasoning_tokens))))
+               (output-items (js-array)))
+          (when (> (js-length reasoning) 0)
+            (js-call output-items :push
+              (js-object :id (new-id "rs") :type "reasoning" :summary (js-array (js-object :type "summary_text" :text reasoning)))))
+          (when (> (js-length text) 0)
+            (js-call output-items :push
+              (js-object :id (new-id "msg") :type "message" :role "assistant" :status "completed"
+                :content (js-array (js-object :type "output_text" :text text)))))
+          (let ((i 0))
+            (while (< i (js-length tcs))
+              (let ((tc (aref tcs i)))
+                (js-call output-items :push
+                  (js-object :id (new-id "fc") :type "function_call" :call_id (get tc :id)
+                    :name (get tc :name) :arguments (get tc :arguments_json))))
+              (setq i (1+ i))))
+          (if (not (truthy? (get req :stream)))
+              (write-json res 200
+                (js-object
+                  :id resp-id
+                  :object "response"
+                  :status "completed"
+                  :model model
+                  :output output-items
+                  :output_text text
+                  :usage usage-obj))
+            (let* ((chunk-size (or (get plan :chunk_size) 16))
+                   (chunk-delay (or (get plan :chunk_delay_ms) 0))
+                   (stream-fault (if (present? fault) (get fault :stream_fault) nil))
+                   (drop-after (if (present? fault) (or (get fault :drop_after_chunks) 1) 1))
+                   (sent-chunks 0)
+                   (aborted false))
+              (start-sse res)
+              (write-sse-event res "response.created"
+                (js-object :type "response.created" :response (js-object :id resp-id :status "in_progress" :model model)))
+              (setq sent-chunks (1+ sent-chunks))
+              (when (and (not aborted) (> (js-length reasoning) 0))
+                (let ((parts (chunk-string reasoning chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (write-sse-event res "response.reasoning_summary_text.delta"
+                        (js-object :type "response.reasoning_summary_text.delta" :delta (aref parts i)))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i)))))
+              (when (and (not aborted) (= stream-fault "malformed-json"))
+                (js-call res :write "data: {broken_json\n\n")
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (= stream-fault "sse-error"))
+                (write-sse-event res "error"
+                  (js-object :type "error" :error (js-object :message (as-string (get fault :message) "Mid-stream error"))))
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (> (js-length text) 0))
+                (let ((parts (chunk-string text chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (write-sse-event res "response.output_text.delta"
+                        (js-object :type "response.output_text.delta" :delta (aref parts i)))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i)))))
+              (when (and (not aborted) (> (js-length tcs) 0))
+                (let ((ti 0))
+                  (while (and (not aborted) (< ti (js-length tcs)))
+                    (let* ((tc (aref tcs ti))
+                           (arg-str (if (truthy? (get tc :invalid_json)) "{broken" (get tc :arguments_json)))
+                           (arg-parts (chunk-string arg-str (Math/max 16 chunk-size)))
+                           (pi 0))
+                      (write-sse-event res "response.output_item.added"
+                        (js-object :type "response.output_item.added" :output_index ti
+                          :item (js-object :type "function_call" :id (new-id "fc") :call_id (get tc :id)
+                                  :name (get tc :name) :arguments "")))
+                      (while (and (not aborted) (< pi (js-length arg-parts)))
+                        (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                        (write-sse-event res "response.function_call_arguments.delta"
+                          (js-object :type "response.function_call_arguments.delta" :output_index ti :delta (aref arg-parts pi)))
+                        (setq pi (1+ pi)))
+                      (unless aborted
+                        (write-sse-event res "response.function_call_arguments.done"
+                          (js-object :type "response.function_call_arguments.done" :output_index ti :arguments arg-str))))
+                    (setq ti (1+ ti)))))
+              (unless aborted
+                (write-sse-event res "response.completed"
+                  (js-object :type "response.completed"
+                    :response (js-object :id resp-id :object "response" :status "completed" :model model :output output-items :usage usage-obj)
+                    :usage usage-obj))
+                (js-call res :end))))))))
+
+  (export error-meta write-openai-error parse-chat-request write-chat-response
+          parse-responses-request write-responses-response))

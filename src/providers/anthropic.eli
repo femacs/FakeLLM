@@ -1,0 +1,312 @@
+(module fakellm.providers.anthropic
+  (import "../util.eli" truthy? present? as-string str-lower new-id
+          sleep-ms chunk-string write-json start-sse write-sse-event
+          destroy-stream-socket extract-api-key)
+  (import "../types.eli" make-canonical-request resolve-usage)
+
+  (defun error-type (status)
+    (cond
+      ((= status 400) "invalid_request_error")
+      ((= status 401) "authentication_error")
+      ((= status 403) "permission_error")
+      ((= status 404) "not_found_error")
+      ((= status 413) "request_too_large")
+      ((= status 429) "rate_limit_error")
+      ((= status 529) "overloaded_error")
+      (t "api_error")))
+
+  (defun write-anthropic-error (res fault)
+    (let* ((status (if (= (value-type (get fault :status)) "number") (get fault :status) 500))
+           (etype (or (get fault :type) (error-type status)))
+           (msg (as-string (get fault :message) (str "Simulated Anthropic HTTP " status " error")))
+           (extra (js-object)))
+      (when (present? (get fault :retry_after))
+        (put extra "Retry-After" (str (get fault :retry_after))))
+      (when (and (= status 429) (not (present? (get fault :retry_after))))
+        (put extra "Retry-After" "1"))
+      (write-json res status
+        (js-object :type "error" :error (js-object :type etype :message msg))
+        extra)))
+
+  (defun extract-block-text (content)
+    (cond
+      ((= (value-type content) "string") content)
+      ((Array/isArray content)
+       (let ((parts (js-array))
+             (i 0))
+         (while (< i (js-length content))
+           (let ((b (aref content i)))
+             (when (= (as-string (get b :type) "") "text")
+               (js-call parts :push (as-string (get b :text) ""))))
+           (setq i (1+ i)))
+         (js-call parts :join "\n")))
+      (t "")))
+
+  (defun parse-messages-request (body headers query path)
+    (let* ((raw-sys (get body :system))
+           (sys-parts (js-array))
+           (cache-count 0)
+           (raw-msgs (if (Array/isArray (get body :messages)) (get body :messages) (js-array)))
+           (raw-tools (if (Array/isArray (get body :tools)) (get body :tools) (js-array)))
+           (thinking-obj (get body :thinking))
+           (thinking-budget (if (and (present? thinking-obj) (= (value-type (get thinking-obj :budget_tokens)) "number"))
+                                (get thinking-obj :budget_tokens)
+                              nil))
+           (msgs (js-array))
+           (tools (js-array)))
+      (cond
+        ((= (value-type raw-sys) "string")
+         (js-call sys-parts :push raw-sys))
+        ((Array/isArray raw-sys)
+         (let ((i 0))
+           (while (< i (js-length raw-sys))
+             (let ((b (aref raw-sys i)))
+               (when (present? (get b :cache_control))
+                 (setq cache-count (1+ cache-count)))
+               (when (present? (get b :text))
+                 (js-call sys-parts :push (as-string (get b :text) ""))))
+             (setq i (1+ i))))))
+      (let ((i 0))
+        (while (< i (js-length raw-msgs))
+          (let* ((m (aref raw-msgs i))
+                 (role (str-lower (as-string (get m :role) "user")))
+                 (c (get m :content))
+                 (texts (js-array))
+                 (think-parts (js-array))
+                 (sig "")
+                 (tcs (js-array))
+                 (images (js-array))
+                 (tool-results (js-array)))
+            (cond
+              ((= (value-type c) "string")
+               (js-call texts :push c))
+              ((Array/isArray c)
+               (let ((bi 0))
+                 (while (< bi (js-length c))
+                   (let* ((b (aref c bi))
+                          (bt (as-string (get b :type) "")))
+                     (when (present? (get b :cache_control))
+                       (setq cache-count (1+ cache-count)))
+                     (cond
+                       ((= bt "text")
+                        (js-call texts :push (as-string (get b :text) "")))
+                       ((= bt "thinking")
+                        (js-call think-parts :push (as-string (get b :thinking) ""))
+                        (when (present? (get b :signature))
+                          (setq sig (as-string (get b :signature) ""))))
+                       ((= bt "tool_use")
+                        (js-call tcs :push (js-object :id (get b :id) :name (get b :name) :arguments (get b :input))))
+                       ((= bt "image")
+                        (js-call images :push (or (get b :source) (js-object))))
+                       ((= bt "tool_result")
+                        (js-call tool-results :push
+                          (js-object
+                            :tool_call_id (as-string (get b :tool_use_id) "")
+                            :text (extract-block-text (get b :content)))))))
+                   (setq bi (1+ bi))))))
+            (if (> (js-length tool-results) 0)
+                (let ((ri 0))
+                  (while (< ri (js-length tool-results))
+                    (let ((tr (aref tool-results ri)))
+                      (js-call msgs :push
+                        (js-object
+                          :role "tool"
+                          :text (get tr :text)
+                          :thinking ""
+                          :signature ""
+                          :tool_calls (js-array)
+                          :tool_call_id (get tr :tool_call_id)
+                          :images images)))
+                    (setq ri (1+ ri))))
+              (js-call msgs :push
+                (js-object
+                  :role role
+                  :text (js-call texts :join "\n")
+                  :thinking (js-call think-parts :join "\n")
+                  :signature sig
+                  :tool_calls tcs
+                  :images images))))
+          (setq i (1+ i))))
+      (let ((i 0))
+        (while (< i (js-length raw-tools))
+          (let ((tl (aref raw-tools i)))
+            (when (present? (get tl :cache_control))
+              (setq cache-count (1+ cache-count)))
+            (js-call tools :push
+              (js-object
+                :name (as-string (get tl :name) "")
+                :description (as-string (get tl :description) "")
+                :parameters (or (get tl :input_schema) (js-object)))))
+          (setq i (1+ i))))
+      (make-canonical-request
+        (js-object
+          :provider "anthropic"
+          :protocol "anthropic-messages"
+          :method "POST"
+          :path path
+          :model (as-string (get body :model) "claude-sonnet-4-20250514")
+          :stream (truthy? (get body :stream))
+          :api_key_value (extract-api-key headers query)
+          :system (js-call sys-parts :join "\n\n")
+          :messages msgs
+          :tools tools
+          :thinking_budget thinking-budget
+          :max_tokens (get body :max_tokens)
+          :temperature (get body :temperature)
+          :cache_breakpoints_count cache-count
+          :raw_headers headers
+          :raw_body body))))
+
+  (defasync write-messages-response (res req plan cached-tokens)
+    (let* ((fault (get plan :fault))
+           (delay-ms (or (and (present? fault) (get fault :delay_ms)) (get plan :ttft_delay_ms) 0)))
+      (when (> delay-ms 0)
+        (await (sleep-ms delay-ms)))
+      (if (and (present? fault) (>= (get fault :status) 400))
+          (write-anthropic-error res fault)
+        (let* ((msg-id (new-id "msg"))
+               (model (get req :model))
+               (usage (resolve-usage req plan cached-tokens))
+               (tcs (get plan :tool_calls))
+               (has-tools (> (js-length tcs) 0))
+               (stop-reason (if has-tools "tool_use"
+                              (let ((fr (as-string (get plan :finish_reason) "end_turn")))
+                                (if (or (= fr "stop") (= fr "")) "end_turn" fr))))
+               (thinking (as-string (get plan :thinking) ""))
+               (sig (let ((s (as-string (get plan :signature) "")))
+                      (if (> (js-length s) 0) s (if (> (js-length thinking) 0) (new-id "sig") ""))))
+               (text (as-string (get plan :text) ""))
+               (in-tok (Math/max 1 (- (get usage :input_tokens) (get usage :cache_read_tokens))))
+               (cache-read (get usage :cache_read_tokens))
+               (cache-write (get usage :cache_write_tokens))
+               (out-tok (get usage :output_tokens)))
+          (if (not (truthy? (get req :stream)))
+              (let ((blocks (js-array)))
+                (when (> (js-length thinking) 0)
+                  (js-call blocks :push (js-object :type "thinking" :thinking thinking :signature sig)))
+                (when (> (js-length text) 0)
+                  (js-call blocks :push (js-object :type "text" :text text)))
+                (let ((ti 0))
+                  (while (< ti (js-length tcs))
+                    (let ((tc (aref tcs ti)))
+                      (js-call blocks :push (js-object :type "tool_use" :id (get tc :id) :name (get tc :name) :input (get tc :arguments_obj))))
+                    (setq ti (1+ ti))))
+                (write-json res 200
+                  (js-object
+                    :id msg-id
+                    :type "message"
+                    :role "assistant"
+                    :model model
+                    :content blocks
+                    :stop_reason stop-reason
+                    :stop_sequence nil
+                    :usage (js-object
+                             :input_tokens in-tok
+                             :cache_creation_input_tokens cache-write
+                             :cache_read_input_tokens cache-read
+                             :output_tokens out-tok))))
+            (let* ((chunk-size (or (get plan :chunk_size) 16))
+                   (chunk-delay (or (get plan :chunk_delay_ms) 0))
+                   (stream-fault (if (present? fault) (get fault :stream_fault) nil))
+                   (drop-after (if (present? fault) (or (get fault :drop_after_chunks) 1) 1))
+                   (block-idx 0)
+                   (sent-chunks 0)
+                   (aborted false))
+              (start-sse res)
+              (write-sse-event res "message_start"
+                (js-object :type "message_start"
+                  :message (js-object :id msg-id :type "message" :role "assistant" :model model
+                             :content (js-array) :stop_reason nil :stop_sequence nil
+                             :usage (js-object :input_tokens in-tok
+                                      :cache_creation_input_tokens cache-write
+                                      :cache_read_input_tokens cache-read
+                                      :output_tokens 1))))
+              (setq sent-chunks (1+ sent-chunks))
+              (when (and (not aborted) (> (js-length thinking) 0))
+                (write-sse-event res "content_block_start"
+                  (js-object :type "content_block_start" :index block-idx
+                    :content_block (js-object :type "thinking" :thinking "")))
+                (let ((parts (chunk-string thinking chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (write-sse-event res "content_block_delta"
+                        (js-object :type "content_block_delta" :index block-idx
+                          :delta (js-object :type "thinking_delta" :thinking (aref parts i))))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i))))
+                (unless aborted
+                  (write-sse-event res "content_block_delta"
+                    (js-object :type "content_block_delta" :index block-idx
+                      :delta (js-object :type "signature_delta" :signature sig)))
+                  (write-sse-event res "content_block_stop"
+                    (js-object :type "content_block_stop" :index block-idx))
+                  (setq block-idx (1+ block-idx))))
+              (when (and (not aborted) (= stream-fault "malformed-json"))
+                (js-call res :write "data: {broken_json\n\n")
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (= stream-fault "sse-error"))
+                (write-sse-event res "error"
+                  (js-object :type "error"
+                    :error (js-object :type "overloaded_error" :message (as-string (get fault :message) "Overloaded"))))
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (> (js-length text) 0))
+                (write-sse-event res "content_block_start"
+                  (js-object :type "content_block_start" :index block-idx
+                    :content_block (js-object :type "text" :text "")))
+                (let ((parts (chunk-string text chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (write-sse-event res "content_block_delta"
+                        (js-object :type "content_block_delta" :index block-idx
+                          :delta (js-object :type "text_delta" :text (aref parts i))))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i))))
+                (unless aborted
+                  (write-sse-event res "content_block_stop"
+                    (js-object :type "content_block_stop" :index block-idx))
+                  (setq block-idx (1+ block-idx))))
+              (when (and (not aborted) has-tools)
+                (let ((ti 0))
+                  (while (and (not aborted) (< ti (js-length tcs)))
+                    (let* ((tc (aref tcs ti))
+                           (arg-str (if (truthy? (get tc :invalid_json)) "{broken" (get tc :arguments_json)))
+                           (arg-parts (chunk-string arg-str (Math/max 16 chunk-size)))
+                           (pi 0))
+                      (write-sse-event res "content_block_start"
+                        (js-object :type "content_block_start" :index block-idx
+                          :content_block (js-object :type "tool_use" :id (get tc :id) :name (get tc :name) :input (js-object))))
+                      (while (and (not aborted) (< pi (js-length arg-parts)))
+                        (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                        (write-sse-event res "content_block_delta"
+                          (js-object :type "content_block_delta" :index block-idx
+                            :delta (js-object :type "input_json_delta" :partial_json (aref arg-parts pi))))
+                        (setq pi (1+ pi)))
+                      (unless aborted
+                        (write-sse-event res "content_block_stop"
+                          (js-object :type "content_block_stop" :index block-idx))
+                        (setq block-idx (1+ block-idx))))
+                    (setq ti (1+ ti)))))
+              (unless aborted
+                (write-sse-event res "message_delta"
+                  (js-object :type "message_delta"
+                    :delta (js-object :stop_reason stop-reason :stop_sequence nil)
+                    :usage (js-object :output_tokens out-tok)))
+                (write-sse-event res "message_stop"
+                  (js-object :type "message_stop"))
+                (js-call res :end))))))))
+
+  (export error-type write-anthropic-error parse-messages-request write-messages-response))

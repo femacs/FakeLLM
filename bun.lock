@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@femacs/fakellm",
+      "dependencies": {
+        "eliscript": "^0.1.6",
+      },
+    },
+  },
+  "packages": {
+    "eliscript": ["eliscript@0.1.6", "", { "bin": { "eliscript": "bootstrap/host/eliscript-cli.mjs", "eliscript-run": "bootstrap/host/eliscript-cli.mjs", "eliscript-eval": "bootstrap/host/eliscript-cli.mjs", "eliscript-test": "bootstrap/host/eliscript-cli.mjs", "eliscript-build": "bootstrap/host/eliscript-cli.mjs", "eliscript-check": "bootstrap/host/eliscript-cli.mjs", "eliscript-watch": "bootstrap/host/eliscript-cli.mjs", "eliscript-format": "bootstrap/host/eliscript-cli.mjs", "eliscript-compiler": "bootstrap/host/eliscript-cli.mjs" } }, "sha512-pOuA5bhvpyHOBdEAsWU68GczwXHZBnT/mJEJUHqkQgUXPTtxmf0T8iap/7acTEgFs1zyrBzQ0DvO69Kc1cCd8A=="],
+  }
+}

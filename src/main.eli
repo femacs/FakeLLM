@@ -1,0 +1,171 @@
+(module fakellm.main
+  (import "node:fs/promises" readFile writeFile)
+  (import "./util.eli" present? as-string str-lower str-starts-with? safe-json-parse)
+  (import "./store.eli" load-scenario-object)
+  (import "./server.eli" create-fakellm-server)
+  (import "./mcp.eli" start-mcp-stdio)
+
+  (defconst VERSION "0.1.0")
+
+  (defconst HELP_TEXT
+    (str
+      "FakeLLM " VERSION " — Multi-provider LLM API simulator (written in Eliscript)\n\n"
+      "Usage:\n"
+      "  fakellm serve [options]    Start multi-provider HTTP/SSE server + control UI (default)\n"
+      "  fakellm mcp [options]      Start stdio MCP server (integrated HTTP or --server proxy)\n"
+      "  fakellm connect [tool]     Print local client & MCP driver config snippet (model-agnostic)\n"
+      "  fakellm version            Print version\n"
+      "  fakellm help               Show this help\n\n"
+      "Options:\n"
+      "  --host <addr>              Bind address (default: 127.0.0.1)\n"
+      "  --port <num>               Bind port, 0 for ephemeral (default: 8787)\n"
+      "  --mode <m>                 virtual | mcp | external (default: virtual; mcp for `mcp`)\n"
+      "  --scenario <file>          Load scenario JSON file on startup\n"
+      "  --api-key <key>            Require matching API key (returns authentic 401 otherwise)\n"
+      "  --driver-cmd <cmd>         User-supplied command speaking open JSON stdin->stdout contract\n"
+      "  --driver-url <url>         User-supplied webhook URL speaking open JSON HTTP POST contract\n"
+      "  --server <url>             Remote FakeLLM HTTP URL for `fakellm mcp` proxy mode\n"
+      "  --latency-ms <n>           Default TTFT delay in milliseconds\n"
+      "  --chunk-delay-ms <n>       Default inter-chunk SSE delay in milliseconds\n"
+      "  --hold-timeout-ms <n>      Hold timeout for mcp/manual/external modes (default: 120000)\n"
+      "  --print-url-file <path>    Write bound HTTP base URL to file once listening\n"
+      "  --quiet                    Suppress startup log line\n"))
+
+  (defun format-connect-snippet (tool host port)
+    (let* ((tname (str-lower (as-string tool "generic")))
+           (base (str "http://" host ":" port))
+           (mcp-cfg (JSON/stringify
+                      (js-object
+                        :mcpServers (js-object
+                                      :fakellm (js-object
+                                                 :command "fakellm"
+                                                 :args (js-array "mcp" "--server" base))))
+                      nil 2)))
+      (str
+        "FakeLLM local connection guide for tool: " tname "\n"
+        "Policy: tool-facing simulation only — no vendor credentials or underlying model required.\n"
+        "Responses carry header: X-FakeLLM-Simulated: true\n\n"
+        "1) As Client under test (works even with no real model/quota configured):\n"
+        "   OPENAI_BASE_URL=" base "/v1\n"
+        "   ANTHROPIC_BASE_URL=" base "\n"
+        "   GEMINI_BASE_URL=" base "/v1beta\n"
+        "   DEEPSEEK_BASE_URL=" base "/deepseek/v1\n"
+        "   API key: any dummy value (or match --api-key)\n\n"
+        "2) As Driver peer via MCP (stdio proxy or Streamable HTTP):\n"
+        "   HTTP MCP endpoint: " base "/mcp\n"
+        "   Admin / Web UI:    " base "/__fake/ui\n"
+        mcp-cfg "\n")))
+
+  (defun parse-args (argv)
+    (let* ((opts (js-object
+                   :command "serve"
+                   :tool "generic"
+                   :host "127.0.0.1"
+                   :port 8787
+                   :mode nil
+                   :scenario nil
+                   :expected_api_key nil
+                   :driver_cmd nil
+                   :driver_url nil
+                   :server_url nil
+                   :default_latency_ms 0
+                   :default_chunk_delay_ms 0
+                   :hold_timeout_ms 120000
+                   :print_url_file nil
+                   :quiet false))
+           (i 0)
+           (len (js-length argv)))
+      (when (> len 0)
+        (let ((first (aref argv 0)))
+          (cond
+            ((or (= first "serve") (= first "mcp") (= first "connect") (= first "help") (= first "version"))
+             (put opts :command first)
+             (setq i 1)
+             (when (and (= first "connect") (< i len) (not (str-starts-with? (aref argv i) "-")))
+               (put opts :tool (aref argv i))
+               (setq i 2)))
+            ((or (= first "--help") (= first "-h"))
+             (put opts :command "help")
+             (setq i 1))
+            ((or (= first "--version") (= first "-v"))
+             (put opts :command "version")
+             (setq i 1)))))
+      (while (< i len)
+        (let ((arg (aref argv i))
+              (next (if (< (+ i 1) len) (aref argv (+ i 1)) nil)))
+          (cond
+            ((or (= arg "--help") (= arg "-h")) (put opts :command "help"))
+            ((or (= arg "--version") (= arg "-v")) (put opts :command "version"))
+            ((= arg "--quiet") (put opts :quiet t))
+            ((and (= arg "--host") (present? next)) (put opts :host next) (setq i (1+ i)))
+            ((and (= arg "--port") (present? next)) (put opts :port (globalThis.Number next)) (setq i (1+ i)))
+            ((and (= arg "--mode") (present? next)) (put opts :mode (str-lower next)) (setq i (1+ i)))
+            ((and (= arg "--scenario") (present? next)) (put opts :scenario next) (setq i (1+ i)))
+            ((and (= arg "--api-key") (present? next)) (put opts :expected_api_key next) (setq i (1+ i)))
+            ((and (= arg "--driver-cmd") (present? next)) (put opts :driver_cmd next) (setq i (1+ i)))
+            ((and (= arg "--driver-url") (present? next)) (put opts :driver_url next) (setq i (1+ i)))
+            ((and (= arg "--server") (present? next)) (put opts :server_url next) (setq i (1+ i)))
+            ((and (= arg "--latency-ms") (present? next)) (put opts :default_latency_ms (globalThis.Number next)) (setq i (1+ i)))
+            ((and (= arg "--chunk-delay-ms") (present? next)) (put opts :default_chunk_delay_ms (globalThis.Number next)) (setq i (1+ i)))
+            ((and (= arg "--hold-timeout-ms") (present? next)) (put opts :hold_timeout_ms (globalThis.Number next)) (setq i (1+ i)))
+            ((and (= arg "--print-url-file") (present? next)) (put opts :print_url_file next) (setq i (1+ i)))))
+        (setq i (1+ i)))
+      (when (nil? (get opts :mode))
+        (put opts :mode (if (= (get opts :command) "mcp") "mcp" "virtual")))
+      opts))
+
+  (defasync run-main (argv)
+    (let* ((opts (parse-args argv))
+           (cmd (get opts :command)))
+      (cond
+        ((= cmd "version")
+         (js-call (get globalThis.process :stdout) :write (str VERSION "\n")))
+        ((= cmd "help")
+         (js-call (get globalThis.process :stdout) :write HELP_TEXT))
+        ((= cmd "connect")
+         (js-call (get globalThis.process :stdout) :write
+           (format-connect-snippet (get opts :tool) (get opts :host) (get opts :port))))
+        ((and (= cmd "mcp") (present? (get opts :server_url)))
+         (unless (get opts :quiet)
+           (js-call (get globalThis.process :stderr) :write
+             (str "FakeLLM MCP stdio proxy -> " (get opts :server_url) "\n")))
+         (start-mcp-stdio nil (get opts :server_url)))
+        (t
+         (let* ((app (create-fakellm-server opts))
+                (store (get app :store))
+                (scenario-path (get opts :scenario)))
+           (when (present? scenario-path)
+             (let* ((content (await (readFile scenario-path "utf8")))
+                    (obj (safe-json-parse content nil)))
+               (unless (present? obj)
+                 (throw (new globalThis.Error (str "Invalid scenario JSON: " scenario-path))))
+               (load-scenario-object store obj)))
+           (let ((url (await (funcall (get app :start)))))
+             (when (present? (get opts :print_url_file))
+               (await (writeFile (get opts :print_url_file) (str url "\n") "utf8")))
+             (let ((stream (if (= cmd "mcp")
+                               (get globalThis.process :stderr)
+                             (get globalThis.process :stdout))))
+               (unless (get opts :quiet)
+                 (js-call stream :write
+                   (str "FakeLLM " VERSION " listening on " url " (mode=" (get store :mode) ")\n"))))
+             (when (= cmd "mcp")
+               (start-mcp-stdio store))
+             (let ((shutdown (lambda ()
+                               (js-call (funcall (get app :stop)) :then
+                                 (lambda () (js-call globalThis.process :exit 0))))))
+               (js-call globalThis.process :on "SIGINT" shutdown)
+               (js-call globalThis.process :on "SIGTERM" shutdown))))))))
+
+  (let ((argv (js-call (get globalThis.process :argv) :slice 2)))
+    (when (let ((entry (aref (get globalThis.process :argv) 1)))
+            (and (present? entry)
+                 (or (str-starts-with? (js-call entry :replace (new globalThis.RegExp "^.*/") "") "main.")
+                     (js-call entry :includes "fakellm"))))
+      (js-call (run-main argv) :catch
+        (lambda (err)
+          (js-call (get globalThis.process :stderr) :write
+            (str "FakeLLM fatal: " (or (get err :stack) (get err :message) (str err)) "\n"))
+          (js-call globalThis.process :exit 1)))))
+
+  (export VERSION format-connect-snippet parse-args run-main))

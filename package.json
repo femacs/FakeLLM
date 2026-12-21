@@ -1,0 +1,24 @@
+{
+  "name": "@femacs/fakellm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Multi-provider LLM API simulator (OpenAI, Anthropic, Gemini, DeepSeek) with fault injection, MCP control, and external AI agent bridges — written in Eliscript",
+  "bin": {
+    "fakellm": "./bin/fakellm"
+  },
+  "dependencies": {
+    "eliscript": "^0.1.6"
+  },
+  "engines": {
+    "node": ">=24.0.0",
+    "bun": ">=1.4.0"
+  },
+  "scripts": {
+    "build": "eliscript-build --config eliscript.json",
+    "check": "eliscript-check --json --config eliscript.json",
+    "start": "bun dist/main.mjs serve",
+    "mcp": "bun dist/main.mjs mcp",
+    "test": "bun run build && eliscript-test --root . tests"
+  }
+}

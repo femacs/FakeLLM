@@ -1,0 +1,42 @@
+#!/usr/bin/env sh
+set -eu
+
+SOURCE="$0"
+while [ -L "$SOURCE" ]; do
+  DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+  SOURCE=$(readlink "$SOURCE")
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$DIR/$SOURCE" ;;
+  esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd)
+PROJECT_DIR=$(dirname -- "$SCRIPT_DIR")
+
+if [ -n "${FAKELLM_RUNTIME:-}" ]; then
+  RUNTIME="$FAKELLM_RUNTIME"
+elif command -v bun >/dev/null 2>&1; then
+  RUNTIME="bun"
+elif command -v node >/dev/null 2>&1; then
+  RUNTIME="node"
+else
+  echo "fakellm: neither bun nor node found in PATH" >&2
+  exit 1
+fi
+
+ENTRY="$PROJECT_DIR/dist/main.mjs"
+if [ ! -f "$ENTRY" ] || [ "${FAKELLM_REBUILD:-0}" = "1" ]; then
+  if [ -n "${ELISCRIPT_BUILD:-}" ]; then
+    BUILDER="$ELISCRIPT_BUILD"
+  elif [ -x "$PROJECT_DIR/node_modules/.bin/eliscript-build" ]; then
+    BUILDER="$PROJECT_DIR/node_modules/.bin/eliscript-build"
+  elif command -v eliscript-build >/dev/null 2>&1; then
+    BUILDER="eliscript-build"
+  else
+    echo "fakellm: eliscript-build not found (run bun install first)" >&2
+    exit 1
+  fi
+  (cd "$PROJECT_DIR" && "$BUILDER" --config eliscript.json >&2)
+fi
+
+exec "$RUNTIME" "$ENTRY" "$@"

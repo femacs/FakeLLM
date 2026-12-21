@@ -1,0 +1,119 @@
+(module tests.unit.test
+  (import "node:test" test)
+  (import "node:assert/strict" :default assert)
+  (import "../src/util.eli" truthy? estimate-tokens chunk-string safe-json-parse
+          normalize-headers extract-api-key sha256-hex)
+  (import "../src/types.eli" make-canonical-request normalize-fault normalize-plan
+          normalize-tool-calls resolve-usage openai-models-response gemini-models-response)
+  (import "../src/store.eli" create-store next-step-counts add-rule match-rule
+          cache-lookup-and-update register-driver list-drivers unregister-driver
+          reset-store set-global-fault consume-global-fault)
+  (import "../src/driver.eli" parse-external-output)
+  (import "../src/main.eli" parse-args format-connect-snippet)
+  (import "../src/mcp.eli" MCP_TOOLS handle-jsonrpc)
+  (import "../src/server.eli" match-gemini-path)
+
+  (test "util helpers: truthy?, estimate-tokens, chunk-string, sha256, header key extraction" (lambda ()
+    (js-call assert :equal (truthy? nil) false)
+    (js-call assert :equal (truthy? false) false)
+    (js-call assert :equal (truthy? 0) t)
+    (js-call assert :equal (truthy? "") t)
+    (js-call assert :ok (>= (estimate-tokens "hello world") 3))
+    (js-call assert :ok (> (estimate-tokens "中文测试字符串") 5))
+    (js-call assert :deepEqual (chunk-string "abcdefg" 3) (js-array "abc" "def" "g"))
+    (js-call assert :equal (safe-json-parse "bad" "fallback") "fallback")
+    (js-call assert :equal (js-length (sha256-hex "prefix")) 64)
+    (let ((hdrs (normalize-headers (js-object "Authorization" "Bearer sk-123" "X-Api-Key" "other"))))
+      (js-call assert :equal (extract-api-key hdrs nil) "sk-123"))
+    (let ((hdrs2 (normalize-headers (js-object "X-Goog-Api-Key" "g-key"))))
+      (js-call assert :equal (extract-api-key hdrs2 nil) "g-key"))))
+
+  (test "types normalization: canonical request, fault shorthand, tool calls, models" (lambda ()
+    (let ((req (make-canonical-request
+                 (js-object :provider "openai" :model "gpt-4.1" :stream t
+                   :system "sys"
+                   :messages (js-array (js-object :role "user" :text "hello"))))))
+      (js-call assert :equal (get req :provider) "openai")
+      (js-call assert :equal (get req :last_user_text) "hello")
+      (js-call assert :equal (js-length (get req :prefix_hash)) 64))
+    (let ((f1 (normalize-fault 429))
+          (f2 (normalize-fault "mid-stream-drop"))
+          (f3 (normalize-fault "503")))
+      (js-call assert :equal (get f1 :status) 429)
+      (js-call assert :equal (get f2 :stream_fault) "mid-stream-drop")
+      (js-call assert :equal (get f3 :status) 503))
+    (let ((tcs (normalize-tool-calls (js-array (js-object :name "read" :arguments (js-object :path "a.el"))))))
+      (js-call assert :equal (js-length tcs) 1)
+      (js-call assert :equal (get (aref tcs 0) :arguments_json) "{\"path\":\"a.el\"}"))
+    (let ((plan (normalize-plan (js-object :text "hi" :tool_calls (js-array)))))
+      (js-call assert :equal (get plan :finish_reason) "stop"))
+    (js-call assert :ok (> (js-length (get (openai-models-response) :data)) 5))
+    (js-call assert :ok (> (js-length (get (gemini-models-response) :models)) 5))))
+
+  (test "store rules, fail_times, global fault, prefix cache, and model-less driver registry" (lambda ()
+    (let ((store (create-store (js-object :mode "virtual"))))
+      (add-rule store
+        (js-object
+          :match (js-object :prompt_regex "alpha.*beta" :has_tool_result false)
+          :fault (js-object :status 429)
+          :fail_times 2
+          :response (js-object :text "ok-after-2")))
+      (let ((req (make-canonical-request
+                   (js-object :provider "openai" :model "gpt-4.1"
+                     :messages (js-array (js-object :role "user" :text "alpha 123 beta"))))))
+        (next-step-counts store req)
+        (let ((r1 (match-rule store req))
+              (r2 (match-rule store req))
+              (r3 (match-rule store req)))
+          (js-call assert :equal (get (get r1 :fault) :status) 429)
+          (js-call assert :equal (get (get r2 :fault) :status) 429)
+          (js-call assert :equal (get r3 :text) "ok-after-2")))
+      ;; Global fault with fail_times=1
+      (set-global-fault store (js-object :status 500 :fail_times 1))
+      (js-call assert :equal (get (get (consume-global-fault store) :fault) :status) 500)
+      (js-call assert :equal (consume-global-fault store) nil)
+      ;; Driver registry with model-less peer
+      (let ((d (register-driver store (js-object :id "d1" :tool "pi" :transport "mcp"))))
+        (js-call assert :equal (get d :has_model) false)
+        (js-call assert :equal (js-length (list-drivers store)) 1)
+        (js-call assert :equal (unregister-driver store "d1") t)
+        (js-call assert :equal (js-length (list-drivers store)) 0))
+      ;; Prefix cache hit on repeated stable prefix
+      (let ((r-cache (make-canonical-request
+                       (js-object :provider "anthropic" :model "claude-sonnet-4-20250514"
+                         :system "stable system instructions here"
+                         :messages (js-array
+                                     (js-object :role "user" :text "turn 1 long prompt text")
+                                     (js-object :role "assistant" :text "reply 1 long text")
+                                     (js-object :role "user" :text "turn 2"))))))
+        (let ((c1 (cache-lookup-and-update store r-cache))
+              (c2 (cache-lookup-and-update store r-cache)))
+          (js-call assert :ok (> c1 0))
+          (js-call assert :ok (> c2 0))))
+      (reset-store store)
+      (js-call assert :equal (get store :step_counter) 0))))
+
+  (test "driver output parser, Gemini path matcher, CLI parse-args, connect snippet, MCP errors" (async ()
+    (let ((p1 (parse-external-output "{\"text\":\"hi\",\"thinking\":\"th\"}" "external"))
+          (p2 (parse-external-output "plain output" "external")))
+      (js-call assert :equal (get p1 :text) "hi")
+      (js-call assert :equal (get p1 :thinking) "th")
+      (js-call assert :equal (get p2 :text) "plain output"))
+    (let ((g1 (match-gemini-path "/v1beta/models/gemini-2.5-pro:generateContent"))
+          (g2 (match-gemini-path "/gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
+          (g3 (match-gemini-path "/v1/chat/completions")))
+      (js-call assert :equal (get g1 :model) "gemini-2.5-pro")
+      (js-call assert :equal (get g2 :action) "streamGenerateContent")
+      (js-call assert :equal g3 nil))
+    (let ((opts (parse-args (js-array "connect" "opencode" "--port" "9090"))))
+      (js-call assert :equal (get opts :command) "connect")
+      (js-call assert :equal (get opts :tool) "opencode")
+      (js-call assert :equal (get opts :port) 9090))
+    (let ((snippet (format-connect-snippet "pi" "127.0.0.1" 9090)))
+      (js-call assert :ok (js-call snippet :includes "X-FakeLLM-Simulated: true"))
+      (js-call assert :ok (js-call snippet :includes "http://127.0.0.1:9090/mcp")))
+    (js-call assert :equal (js-length MCP_TOOLS) 14)
+    (let* ((store (create-store))
+           (err-reply (await (handle-jsonrpc store (js-object :jsonrpc "2.0" :id 9 :method "nonexistent/method")))))
+      (js-call assert :equal (get (get err-reply :error) :code) -32601))))
+)

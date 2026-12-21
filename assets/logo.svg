@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="FakeLLM logo">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1220"/>
+    </linearGradient>
+    <linearGradient id="prismGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C4B5FD"/>
+      <stop offset="48%" stop-color="#7F5AB6"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="rayGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#A382E8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded obsidian badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bgGrad)" stroke="#334155" stroke-width="2.5"/>
+  <!-- Dashed simulation ring (deterministic sandbox) -->
+  <circle cx="64" cy="64" r="44" fill="none" stroke="#475569" stroke-width="2" stroke-dasharray="6 5" opacity="0.85"/>
+  <!-- 4 multi-provider protocol rays (OpenAI / Anthropic / Gemini / DeepSeek) -->
+  <line x1="64" y1="20" x2="64" y2="34" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
+  <line x1="64" y1="94" x2="64" y2="108" stroke="#A382E8" stroke-width="3" stroke-linecap="round"/>
+  <line x1="20" y1="64" x2="34" y2="64" stroke="#A382E8" stroke-width="3" stroke-linecap="round"/>
+  <line x1="94" y1="64" x2="108" y2="64" stroke="#38BDF8" stroke-width="3" stroke-linecap="round"/>
+  <!-- Endpoint nodes -->
+  <circle cx="64" cy="18" r="4" fill="#38BDF8"/>
+  <circle cx="64" cy="110" r="4" fill="#A382E8"/>
+  <circle cx="18" cy="64" r="4" fill="#A382E8"/>
+  <circle cx="110" cy="64" r="4" fill="#38BDF8"/>
+  <!-- Hollow geometric prism diamond (simulated core) -->
+  <polygon points="64,34 94,64 64,94 34,64" fill="#0F172A" fill-opacity="0.7" stroke="url(#prismGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <!-- Stylized Lisp-inspired parentheses spark inside prism -->
+  <path d="M55 50 C48 58, 48 70, 55 78" fill="none" stroke="#C4B5FD" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M73 50 C80 58, 80 70, 73 78" fill="none" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
+  <!-- Central signal dot -->
+  <circle cx="64" cy="64" r="5" fill="url(#rayGrad)"/>
+</svg>

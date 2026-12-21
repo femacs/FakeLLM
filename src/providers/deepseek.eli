@@ -1,0 +1,41 @@
+(module fakellm.providers.deepseek
+  (import "../util.eli" present? as-string str-lower str-includes? write-json)
+  (import "./openai.eli" parse-chat-request write-chat-response error-meta)
+
+  (defun deepseek-error-meta (status)
+    (cond
+      ((= status 402) (js-object :type "insufficient_balance_error" :code "insufficient_balance"))
+      ((= status 422) (js-object :type "invalid_request_error" :code "invalid_parameters"))
+      (t (error-meta status))))
+
+  (defun write-deepseek-error (res fault)
+    (let* ((status (if (= (value-type (get fault :status)) "number") (get fault :status) 500))
+           (meta (deepseek-error-meta status))
+           (err-type (or (get fault :type) (get meta :type)))
+           (err-code (or (get fault :code) (get meta :code)))
+           (msg (as-string (get fault :message) (str "Simulated DeepSeek HTTP " status " error")))
+           (extra (js-object)))
+      (when (present? (get fault :retry_after))
+        (put extra "Retry-After" (str (get fault :retry_after))))
+      (write-json res status
+        (js-object :error (js-object :message msg :type err-type :param nil :code err-code))
+        extra)))
+
+  (defun parse-deepseek-request (body headers query path)
+    (let ((req (parse-chat-request body headers query path "deepseek")))
+      (put req :protocol "deepseek-chat")
+      req))
+
+  (defasync write-deepseek-response (res req plan cached-tokens)
+    (let* ((fault (get plan :fault))
+           (model-lower (str-lower (as-string (get req :model) "")))
+           (needs-reasoning (and (= (js-length (as-string (get plan :thinking) "")) 0)
+                                 (or (str-includes? model-lower "reasoner")
+                                     (str-includes? model-lower "v4.1-flash")))))
+      (when (and (not (present? fault)) needs-reasoning)
+        (put plan :thinking (str "Simulated reasoning trace for " (get req :model) " (step " (or (get req :step) 1) ").")))
+      (if (and (present? fault) (>= (get fault :status) 400))
+          (write-deepseek-error res fault)
+        (await (write-chat-response res req plan cached-tokens (js-object :deepseek t))))))
+
+  (export deepseek-error-meta write-deepseek-error parse-deepseek-request write-deepseek-response))

@@ -1,0 +1,246 @@
+(module fakellm.providers.gemini
+  (import "../util.eli" truthy? present? as-string str-lower
+          sleep-ms chunk-string write-json start-sse write-sse-data
+          set-cors-headers destroy-stream-socket extract-api-key)
+  (import "../types.eli" make-canonical-request resolve-usage)
+
+  (defun rpc-status (status)
+    (cond
+      ((= status 400) "INVALID_ARGUMENT")
+      ((= status 401) "UNAUTHENTICATED")
+      ((= status 403) "PERMISSION_DENIED")
+      ((= status 404) "NOT_FOUND")
+      ((= status 413) "INVALID_ARGUMENT")
+      ((= status 429) "RESOURCE_EXHAUSTED")
+      ((= status 503) "UNAVAILABLE")
+      (t "INTERNAL")))
+
+  (defun write-gemini-error (res fault)
+    (let* ((status (if (= (value-type (get fault :status)) "number") (get fault :status) 500))
+           (gstatus (or (get fault :code) (rpc-status status)))
+           (msg (as-string (get fault :message) (str "Simulated Gemini HTTP " status " error")))
+           (extra (js-object)))
+      (when (present? (get fault :retry_after))
+        (put extra "Retry-After" (str (get fault :retry_after))))
+      (write-json res status
+        (js-object :error (js-object :code status :message msg :status gstatus))
+        extra)))
+
+  (defun extract-parts-text (parts)
+    (let ((texts (js-array)))
+      (when (Array/isArray parts)
+        (let ((i 0))
+          (while (< i (js-length parts))
+            (let ((p (aref parts i)))
+              (when (present? (get p :text))
+                (js-call texts :push (as-string (get p :text) ""))))
+            (setq i (1+ i)))))
+      (js-call texts :join "\n")))
+
+  (defun parse-gemini-request (body headers query path model is-stream)
+    (let* ((sys-inst (or (get body :systemInstruction) (get body :system_instruction)))
+           (sys-text (if (present? sys-inst) (extract-parts-text (get sys-inst :parts)) ""))
+           (raw-contents (if (Array/isArray (get body :contents)) (get body :contents) (js-array)))
+           (raw-tools (if (Array/isArray (get body :tools)) (get body :tools) (js-array)))
+           (gen-cfg (or (get body :generationConfig) (get body :generation_config) (js-object)))
+           (think-cfg (or (get gen-cfg :thinkingConfig) (get gen-cfg :thinking_config)))
+           (msgs (js-array))
+           (tools (js-array))
+           (i 0))
+      (while (< i (js-length raw-contents))
+        (let* ((c (aref raw-contents i))
+               (raw-role (str-lower (as-string (get c :role) "user")))
+               (role (if (= raw-role "model") "assistant" raw-role))
+               (parts (if (Array/isArray (get c :parts)) (get c :parts) (js-array)))
+               (texts (js-array))
+               (thinks (js-array))
+               (tcs (js-array))
+               (images (js-array))
+               (fn-responses (js-array))
+               (pi 0))
+          (while (< pi (js-length parts))
+            (let ((p (aref parts pi)))
+              (cond
+                ((truthy? (get p :thought))
+                 (js-call thinks :push (as-string (get p :text) "")))
+                ((present? (get p :text))
+                 (js-call texts :push (as-string (get p :text) "")))
+                ((present? (get p :functionCall))
+                 (let ((fc (get p :functionCall)))
+                   (js-call tcs :push (js-object :id (str "call_" pi) :name (get fc :name) :arguments (or (get fc :args) (js-object))))))
+                ((present? (get p :functionResponse))
+                 (let ((fr (get p :functionResponse)))
+                   (js-call fn-responses :push
+                     (js-object :name (get fr :name) :text (JSON/stringify (or (get fr :response) (js-object)))))))
+                ((present? (get p :inlineData))
+                 (js-call images :push (get p :inlineData)))))
+            (setq pi (1+ pi)))
+          (if (> (js-length fn-responses) 0)
+              (let ((ri 0))
+                (while (< ri (js-length fn-responses))
+                  (let ((fr (aref fn-responses ri)))
+                    (js-call msgs :push
+                      (js-object :role "tool" :text (get fr :text) :thinking "" :signature ""
+                        :tool_calls (js-array) :tool_call_id (as-string (get fr :name) "") :images images)))
+                  (setq ri (1+ ri))))
+            (js-call msgs :push
+              (js-object :role role :text (js-call texts :join "\n") :thinking (js-call thinks :join "\n")
+                :signature "" :tool_calls tcs :images images))))
+        (setq i (1+ i)))
+      (setq i 0)
+      (while (< i (js-length raw-tools))
+        (let ((decls (get (aref raw-tools i) :functionDeclarations)))
+          (when (Array/isArray decls)
+            (let ((di 0))
+              (while (< di (js-length decls))
+                (let ((d (aref decls di)))
+                  (js-call tools :push
+                    (js-object :name (as-string (get d :name) "")
+                      :description (as-string (get d :description) "")
+                      :parameters (or (get d :parameters) (js-object)))))
+                (setq di (1+ di))))))
+        (setq i (1+ i)))
+      (make-canonical-request
+        (js-object
+          :provider "gemini"
+          :protocol "gemini-generate"
+          :method "POST"
+          :path path
+          :model (as-string model "gemini-2.5-pro")
+          :stream (truthy? is-stream)
+          :api_key_value (extract-api-key headers query)
+          :system sys-text
+          :messages msgs
+          :tools tools
+          :thinking_budget (if (and (present? think-cfg) (= (value-type (get think-cfg :thinkingBudget)) "number"))
+                               (get think-cfg :thinkingBudget)
+                             nil)
+          :max_tokens (get gen-cfg :maxOutputTokens)
+          :temperature (get gen-cfg :temperature)
+          :raw_headers headers
+          :raw_body body))))
+
+  (defasync write-gemini-response (res req plan cached-tokens query)
+    (let* ((fault (get plan :fault))
+           (delay-ms (or (and (present? fault) (get fault :delay_ms)) (get plan :ttft_delay_ms) 0)))
+      (when (> delay-ms 0)
+        (await (sleep-ms delay-ms)))
+      (if (and (present? fault) (>= (get fault :status) 400))
+          (write-gemini-error res fault)
+        (let* ((model (get req :model))
+               (usage (resolve-usage req plan cached-tokens))
+               (tcs (get plan :tool_calls))
+               (thinking (as-string (get plan :thinking) ""))
+               (text (as-string (get plan :text) ""))
+               (usage-meta (js-object
+                             :promptTokenCount (get usage :input_tokens)
+                             :candidatesTokenCount (get usage :output_tokens)
+                             :totalTokenCount (get usage :total_tokens)
+                             :cachedContentTokenCount (get usage :cache_read_tokens)
+                             :thoughtsTokenCount (get usage :reasoning_tokens))))
+          (if (not (truthy? (get req :stream)))
+              (let ((parts (js-array)))
+                (when (> (js-length thinking) 0)
+                  (js-call parts :push (js-object :thought t :text thinking)))
+                (when (> (js-length text) 0)
+                  (js-call parts :push (js-object :text text)))
+                (let ((ti 0))
+                  (while (< ti (js-length tcs))
+                    (let ((tc (aref tcs ti)))
+                      (js-call parts :push (js-object :functionCall (js-object :name (get tc :name) :args (get tc :arguments_obj)))))
+                    (setq ti (1+ ti))))
+                (write-json res 200
+                  (js-object
+                    :candidates (js-array (js-object
+                                            :content (js-object :role "model" :parts parts)
+                                            :finishReason "STOP"
+                                            :index 0))
+                    :usageMetadata usage-meta
+                    :modelVersion model)))
+            (let* ((alt (if (present? query) (js-call query :get "alt") nil))
+                   (accept (as-string (get (get req :raw_headers) "accept") ""))
+                   (sse-mode (or (= alt "sse") (js-call accept :includes "text/event-stream")))
+                   (chunk-size (or (get plan :chunk_size) 16))
+                   (chunk-delay (or (get plan :chunk_delay_ms) 0))
+                   (stream-fault (if (present? fault) (get fault :stream_fault) nil))
+                   (drop-after (if (present? fault) (or (get fault :drop_after_chunks) 1) 1))
+                   (sent-chunks 0)
+                   (first-json t)
+                   (aborted false)
+                   (emit-chunk (lambda (obj)
+                                 (if sse-mode
+                                     (write-sse-data res obj)
+                                   (progn
+                                     (if first-json
+                                         (progn
+                                           (js-call res :write (str "[" (JSON/stringify obj)))
+                                           (setq first-json false))
+                                       (js-call res :write (str ",\n" (JSON/stringify obj)))))))))
+              (if sse-mode
+                  (start-sse res)
+                (progn
+                  (set-cors-headers res)
+                  (js-call res :setHeader "Content-Type" "application/json; charset=utf-8")
+                  (put res :statusCode 200)
+                  (when (= (value-type (get res :flushHeaders)) "function")
+                    (js-call res :flushHeaders))))
+              (when (and (not aborted) (> (js-length thinking) 0))
+                (let ((parts (chunk-string thinking chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (funcall emit-chunk (js-object
+                                            :candidates (js-array (js-object :content (js-object :role "model" :parts (js-array (js-object :thought t :text (aref parts i)))) :index 0))
+                                            :modelVersion model))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i)))))
+              (when (and (not aborted) (= stream-fault "malformed-json"))
+                (js-call res :write (if sse-mode "data: {broken_json\n\n" "[{broken"))
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (= stream-fault "sse-error"))
+                (if sse-mode
+                    (write-sse-data res (js-object :error (js-object :code 500 :message (as-string (get fault :message) "Mid-stream Gemini error") :status "INTERNAL")))
+                  (js-call res :write (JSON/stringify (js-object :error (js-object :code 500 :message "Mid-stream Gemini error" :status "INTERNAL")))))
+                (js-call res :end)
+                (setq aborted t))
+              (when (and (not aborted) (> (js-length text) 0))
+                (let ((parts (chunk-string text chunk-size))
+                      (i 0))
+                  (while (and (not aborted) (< i (js-length parts)))
+                    (when (and (= stream-fault "mid-stream-drop") (>= sent-chunks drop-after))
+                      (await (sleep-ms 10))
+                      (destroy-stream-socket res)
+                      (setq aborted t))
+                    (unless aborted
+                      (when (> chunk-delay 0) (await (sleep-ms chunk-delay)))
+                      (funcall emit-chunk (js-object
+                                            :candidates (js-array (js-object :content (js-object :role "model" :parts (js-array (js-object :text (aref parts i)))) :index 0))
+                                            :modelVersion model))
+                      (setq sent-chunks (1+ sent-chunks)))
+                    (setq i (1+ i)))))
+              (when (and (not aborted) (> (js-length tcs) 0))
+                (let ((fn-parts (js-array))
+                      (ti 0))
+                  (while (< ti (js-length tcs))
+                    (let ((tc (aref tcs ti)))
+                      (js-call fn-parts :push (js-object :functionCall (js-object :name (get tc :name) :args (get tc :arguments_obj)))))
+                    (setq ti (1+ ti)))
+                  (funcall emit-chunk (js-object
+                                        :candidates (js-array (js-object :content (js-object :role "model" :parts fn-parts) :index 0))
+                                        :modelVersion model))))
+              (unless aborted
+                (funcall emit-chunk (js-object
+                                      :candidates (js-array (js-object :content (js-object :role "model" :parts (js-array)) :finishReason "STOP" :index 0))
+                                      :usageMetadata usage-meta
+                                      :modelVersion model))
+                (unless sse-mode
+                  (js-call res :write (if first-json "[]" "]\n")))
+                (js-call res :end))))))))
+
+  (export rpc-status write-gemini-error parse-gemini-request write-gemini-response))

@@ -1,0 +1,294 @@
+(module fakellm.types
+  (import "./util.eli" truthy? present? as-string str-lower str-trim
+          sha256-hex new-id iso-now estimate-tokens safe-json-parse)
+
+  (defconst MODEL_CATALOG
+    (js-array
+      (js-object :id "gpt-4.1" :object "model" :owned_by "openai" :provider "openai" :context_window 1047576 :max_output_tokens 32768)
+      (js-object :id "gpt-5" :object "model" :owned_by "openai" :provider "openai-responses" :context_window 400000 :max_output_tokens 128000)
+      (js-object :id "o3-mini" :object "model" :owned_by "openai" :provider "openai" :context_window 200000 :max_output_tokens 100000)
+      (js-object :id "claude-sonnet-4-20250514" :object "model" :owned_by "anthropic" :provider "anthropic" :context_window 200000 :max_output_tokens 64000)
+      (js-object :id "claude-opus-4-20250514" :object "model" :owned_by "anthropic" :provider "anthropic" :context_window 200000 :max_output_tokens 32000)
+      (js-object :id "gemini-2.5-pro" :object "model" :owned_by "google" :provider "gemini" :context_window 1048576 :max_output_tokens 65536)
+      (js-object :id "gemini-2.5-flash" :object "model" :owned_by "google" :provider "gemini" :context_window 1048576 :max_output_tokens 65536)
+      (js-object :id "deepseek-chat" :object "model" :owned_by "deepseek" :provider "deepseek" :context_window 128000 :max_output_tokens 8192)
+      (js-object :id "deepseek-reasoner" :object "model" :owned_by "deepseek" :provider "deepseek" :context_window 128000 :max_output_tokens 65536)
+      (js-object :id "deepseek-v4.1-flash" :object "model" :owned_by "deepseek" :provider "deepseek" :context_window 128000 :max_output_tokens 16384)))
+
+  (defun list-models ()
+    MODEL_CATALOG)
+
+  (defun openai-models-response ()
+    (let ((data (js-array))
+          (i 0))
+      (while (< i (js-length MODEL_CATALOG))
+        (let ((m (aref MODEL_CATALOG i)))
+          (js-call data :push
+            (js-object
+              :id (get m :id)
+              :object "model"
+              :created 1735689600
+              :owned_by (get m :owned_by))))
+        (setq i (1+ i)))
+      (js-object :object "list" :data data)))
+
+  (defun gemini-models-response ()
+    (let ((models (js-array))
+          (i 0))
+      (while (< i (js-length MODEL_CATALOG))
+        (let ((m (aref MODEL_CATALOG i)))
+          (js-call models :push
+            (js-object
+              :name (str "models/" (get m :id))
+              :displayName (get m :id)
+              :inputTokenLimit (get m :context_window)
+              :outputTokenLimit (get m :max_output_tokens)
+              :supportedGenerationMethods (js-array "generateContent" "streamGenerateContent"))))
+        (setq i (1+ i)))
+      (js-object :models models)))
+
+  (defun compute-request-prefix-hash (system-text tools messages)
+    (let* ((stable-msgs (if (and (Array/isArray messages) (> (js-length messages) 1))
+                            (js-call messages :slice 0 (- (js-length messages) 1))
+                          (js-array)))
+           (payload (JSON/stringify (js-object :system system-text :tools tools :messages stable-msgs))))
+      (sha256-hex payload)))
+
+  (defun estimate-messages-tokens (system-text tools messages)
+    (let ((total (estimate-tokens system-text)))
+      (when (Array/isArray tools)
+        (setq total (+ total (estimate-tokens (JSON/stringify tools)))))
+      (when (Array/isArray messages)
+        (let ((i 0))
+          (while (< i (js-length messages))
+            (let ((m (aref messages i)))
+              (setq total (+ total 4))
+              (setq total (+ total (estimate-tokens (as-string (get m :text) ""))))
+              (setq total (+ total (estimate-tokens (as-string (get m :thinking) ""))))
+              (when (Array/isArray (get m :tool_calls))
+                (setq total (+ total (estimate-tokens (JSON/stringify (get m :tool_calls)))))))
+            (setq i (1+ i)))))
+      (if (< total 1) 1 total)))
+
+  (defun estimate-prefix-tokens (system-text tools messages)
+    (let ((total (estimate-tokens system-text)))
+      (when (Array/isArray tools)
+        (setq total (+ total (estimate-tokens (JSON/stringify tools)))))
+      (when (and (Array/isArray messages) (> (js-length messages) 1))
+        (let ((i 0)
+              (limit (- (js-length messages) 1)))
+          (while (< i limit)
+            (let ((m (aref messages i)))
+              (setq total (+ total 4))
+              (setq total (+ total (estimate-tokens (as-string (get m :text) "")))))
+            (setq i (1+ i)))))
+      total))
+
+  (defun make-canonical-request (spec)
+    (let* ((id (or (get spec :id) (new-id "req")))
+           (provider (as-string (get spec :provider) "openai"))
+           (protocol (as-string (get spec :protocol) provider))
+           (system-text (as-string (get spec :system) ""))
+           (messages (if (Array/isArray (get spec :messages)) (get spec :messages) (js-array)))
+           (tools (if (Array/isArray (get spec :tools)) (get spec :tools) (js-array)))
+           (api-key (as-string (get spec :api_key_value) ""))
+           (last-user "")
+           (has-tool-result false)
+           (has-image false)
+           (i 0))
+      (while (< i (js-length messages))
+        (let* ((m (aref messages i))
+               (role (str-lower (as-string (get m :role) ""))))
+          (when (or (= role "user") (= role "human"))
+            (setq last-user (as-string (get m :text) "")))
+          (when (= role "tool")
+            (setq has-tool-result t))
+          (when (and (Array/isArray (get m :images)) (> (js-length (get m :images)) 0))
+            (setq has-image t)))
+        (setq i (1+ i)))
+      (let* ((last-msg (if (> (js-length messages) 0) (aref messages (- (js-length messages) 1)) nil))
+             (last-role (if (present? last-msg) (str-lower (as-string (get last-msg :role) "")) ""))
+             (last-is-tool (= last-role "tool"))
+             (prefix-hash (compute-request-prefix-hash system-text tools messages))
+             (est-total (estimate-messages-tokens system-text tools messages))
+             (est-prefix (estimate-prefix-tokens system-text tools messages)))
+        (js-object
+          :id id
+          :received_at (iso-now)
+          :provider provider
+          :protocol protocol
+          :method (as-string (get spec :method) "POST")
+          :path (as-string (get spec :path) "")
+          :model (as-string (get spec :model) "")
+          :stream (truthy? (get spec :stream))
+          :api_key_present (> (js-length api-key) 0)
+          :api_key_value api-key
+          :system system-text
+          :messages messages
+          :tools tools
+          :last_user_text last-user
+          :last_role last-role
+          :last_is_tool_result last-is-tool
+          :has_tool_result has-tool-result
+          :has_image has-image
+          :reasoning_effort (if (present? (get spec :reasoning_effort)) (as-string (get spec :reasoning_effort) "") nil)
+          :thinking_budget (if (= (value-type (get spec :thinking_budget)) "number") (get spec :thinking_budget) nil)
+          :max_tokens (if (= (value-type (get spec :max_tokens)) "number") (get spec :max_tokens) nil)
+          :temperature (if (= (value-type (get spec :temperature)) "number") (get spec :temperature) nil)
+          :cache_breakpoints_count (if (= (value-type (get spec :cache_breakpoints_count)) "number") (get spec :cache_breakpoints_count) 0)
+          :prefix_hash prefix-hash
+          :estimated_input_tokens est-total
+          :estimated_prefix_tokens est-prefix
+          :raw_headers (or (get spec :raw_headers) (js-object))
+          :raw_body (or (get spec :raw_body) nil)))))
+
+  (defun normalize-tool-calls (raw)
+    (let ((out (js-array)))
+      (when (Array/isArray raw)
+        (let ((i 0))
+          (while (< i (js-length raw))
+            (let* ((tc (aref raw i))
+                   (id (if (present? (get tc :id)) (as-string (get tc :id)) (new-id "call")))
+                   (fn-obj (get tc :function))
+                   (name (cond
+                           ((present? (get tc :name)) (as-string (get tc :name)))
+                           ((and (present? fn-obj) (present? (get fn-obj :name))) (as-string (get fn-obj :name)))
+                           (t "unknown")))
+                   (raw-args (cond
+                               ((present? (get tc :arguments)) (get tc :arguments))
+                               ((present? (get tc :args)) (get tc :args))
+                               ((present? (get tc :input)) (get tc :input))
+                               ((and (present? fn-obj) (present? (get fn-obj :arguments))) (get fn-obj :arguments))
+                               (t (js-object))))
+                   (args-str (if (= (value-type raw-args) "string") raw-args (JSON/stringify raw-args)))
+                   (args-obj (if (= (value-type raw-args) "string")
+                                 (safe-json-parse raw-args (js-object))
+                               raw-args)))
+              (js-call out :push
+                (js-object
+                  :id id
+                  :name name
+                  :arguments raw-args
+                  :arguments_json args-str
+                  :arguments_obj (or args-obj (js-object))
+                  :invalid_json (truthy? (get tc :invalid_json)))))
+            (setq i (1+ i)))))
+      out))
+
+  (defun normalize-fault (raw)
+    (cond
+      ((not (present? raw)) nil)
+      ((= (value-type raw) "number")
+       (js-object :status raw :message (str "Injected HTTP " raw " fault")))
+      ((= (value-type raw) "string")
+       (let* ((trimmed (str-trim raw))
+              (parsed (safe-json-parse trimmed nil)))
+         (cond
+           ((and (present? parsed) (= (value-type parsed) "object"))
+            (normalize-fault parsed))
+           ((or (= trimmed "mid-stream-drop") (= trimmed "sse-error") (= trimmed "malformed-json"))
+            (js-object :status 200 :stream_fault trimmed :drop_after_chunks 1 :message (str "Injected " trimmed)))
+           (t
+            (let ((n (globalThis.Number trimmed)))
+              (if (and (Number/isFinite n) (>= n 400) (<= n 599))
+                  (js-object :status n :message (str "Injected HTTP " n " fault"))
+                (js-object :status 500 :message trimmed)))))))
+      ((= (value-type raw) "object")
+       (let* ((status (if (= (value-type (get raw :status)) "number") (get raw :status) 500))
+              (out (js-object
+                     :status status
+                     :type (if (present? (get raw :type)) (as-string (get raw :type)) nil)
+                     :code (if (present? (get raw :code)) (as-string (get raw :code)) nil)
+                     :message (if (present? (get raw :message)) (as-string (get raw :message)) (str "Simulated fault (HTTP " status ")"))
+                     :retry_after (if (present? (get raw :retry_after)) (get raw :retry_after) nil)
+                     :stream_fault (if (present? (get raw :stream_fault)) (as-string (get raw :stream_fault)) nil)
+                     :drop_after_chunks (if (= (value-type (get raw :drop_after_chunks)) "number") (get raw :drop_after_chunks) 1)
+                     :delay_ms (if (= (value-type (get raw :delay_ms)) "number") (get raw :delay_ms) 0))))
+         out))
+      (t nil)))
+
+  (defun normalize-plan (raw &rest __opt)
+    (let* ((default-source (if (undefined? (aref __opt 0)) "virtual" (as-string (aref __opt 0) "virtual")))
+           (src (if (= (value-type raw) "object") raw (js-object :text (as-string raw ""))))
+           (fault (normalize-fault (get src :fault)))
+           (text (as-string (get src :text) ""))
+           (thinking (as-string (get src :thinking) ""))
+           (sig (as-string (get src :signature) ""))
+           (tcs (normalize-tool-calls (get src :tool_calls)))
+           (has-tools (> (js-length tcs) 0))
+           (finish (if (present? (get src :finish_reason))
+                       (as-string (get src :finish_reason))
+                     (if has-tools "tool_calls" "stop")))
+           (usage (if (and (present? (get src :usage)) (= (value-type (get src :usage)) "object"))
+                      (get src :usage)
+                    nil)))
+      (js-object
+        :source (if (present? (get src :source)) (as-string (get src :source)) default-source)
+        :fault fault
+        :text text
+        :thinking thinking
+        :signature sig
+        :tool_calls tcs
+        :finish_reason finish
+        :usage usage
+        :chunk_size (if (= (value-type (get src :chunk_size)) "number") (get src :chunk_size) 16)
+        :chunk_delay_ms (if (= (value-type (get src :chunk_delay_ms)) "number") (get src :chunk_delay_ms) 0)
+        :ttft_delay_ms (if (= (value-type (get src :ttft_delay_ms)) "number") (get src :ttft_delay_ms) 0))))
+
+  (defun resolve-usage (req plan cached-tokens)
+    (let ((explicit (get plan :usage)))
+      (if (present? explicit)
+          (let* ((inp (if (= (value-type (get explicit :input_tokens)) "number") (get explicit :input_tokens) (get req :estimated_input_tokens)))
+                 (out (if (= (value-type (get explicit :output_tokens)) "number") (get explicit :output_tokens) 1))
+                 (cr (if (= (value-type (get explicit :cache_read_tokens)) "number") (get explicit :cache_read_tokens) 0))
+                 (cw (if (= (value-type (get explicit :cache_write_tokens)) "number") (get explicit :cache_write_tokens) 0))
+                 (rs (if (= (value-type (get explicit :reasoning_tokens)) "number") (get explicit :reasoning_tokens) 0)))
+            (js-object
+              :input_tokens inp
+              :output_tokens out
+              :total_tokens (+ inp out)
+              :cache_read_tokens cr
+              :cache_write_tokens cw
+              :reasoning_tokens rs))
+        (let* ((inp (if (= (value-type (get req :estimated_input_tokens)) "number") (get req :estimated_input_tokens) 16))
+               (text-tok (estimate-tokens (get plan :text)))
+               (think-tok (estimate-tokens (get plan :thinking)))
+               (tool-tok (if (> (js-length (get plan :tool_calls)) 0)
+                             (estimate-tokens (JSON/stringify (get plan :tool_calls)))
+                           0))
+               (out (Math/max 1 (+ text-tok think-tok tool-tok)))
+               (cr (Math/min inp (if (= (value-type cached-tokens) "number") cached-tokens 0)))
+               (cw (if (and (= cr 0) (> (get req :cache_breakpoints_count) 0))
+                       (get req :estimated_prefix_tokens)
+                     0)))
+          (js-object
+            :input_tokens inp
+            :output_tokens out
+            :total_tokens (+ inp out)
+            :cache_read_tokens cr
+            :cache_write_tokens cw
+            :reasoning_tokens think-tok)))))
+
+  (defun summarize-request (req)
+    (js-object
+      :id (get req :id)
+      :received_at (get req :received_at)
+      :provider (get req :provider)
+      :protocol (get req :protocol)
+      :method (get req :method)
+      :path (get req :path)
+      :model (get req :model)
+      :stream (get req :stream)
+      :message_count (js-length (get req :messages))
+      :tool_count (js-length (get req :tools))
+      :last_user_text (js-call (as-string (get req :last_user_text) "") :slice 0 200)
+      :has_tool_result (get req :has_tool_result)
+      :has_image (get req :has_image)
+      :reasoning_effort (get req :reasoning_effort)
+      :thinking_budget (get req :thinking_budget)
+      :cache_breakpoints_count (get req :cache_breakpoints_count)
+      :prefix_hash (get req :prefix_hash)))
+
+  (export MODEL_CATALOG list-models openai-models-response gemini-models-response
+          estimate-messages-tokens make-canonical-request normalize-tool-calls
+          normalize-fault normalize-plan resolve-usage summarize-request))

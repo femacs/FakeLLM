@@ -1,0 +1,44 @@
+{
+  "mode": "virtual",
+  "rules": [
+    {
+      "id": "step-1-write",
+      "match": { "step": 1 },
+      "response": {
+        "thinking": "I should create the requested file first.",
+        "tool_calls": [
+          {
+            "id": "call_write_1",
+            "name": "write",
+            "arguments": {
+              "path": "hello.txt",
+              "content": "Hello from FakeLLM!\n"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "step-2-read",
+      "match": { "step": 2, "has_tool_result": true },
+      "response": {
+        "thinking": "Let me verify the file contents.",
+        "tool_calls": [
+          {
+            "id": "call_read_2",
+            "name": "read",
+            "arguments": { "path": "hello.txt" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "step-3-summary",
+      "match": { "step": 3, "has_tool_result": true },
+      "response": {
+        "thinking": "File verified. Ready to report.",
+        "text": "# Completed\n\n- Created `hello.txt`\n- Verified contents match `Hello from FakeLLM!`"
+      }
+    }
+  ]
+}

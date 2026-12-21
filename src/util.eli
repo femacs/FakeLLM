@@ -1,0 +1,234 @@
+(module fakellm.util
+  (import "node:crypto" randomBytes createHash)
+
+  (defun truthy? (v)
+    (not (or (nil? v) (undefined? v) (eq v false))))
+
+  (defun present? (v)
+    (not (or (nil? v) (undefined? v))))
+
+  (defun as-string (v &rest __opt)
+    (let ((fallback (if (undefined? (aref __opt 0)) "" (aref __opt 0))))
+      (cond
+        ((not (present? v)) fallback)
+        ((= (value-type v) "string") v)
+        (t (str v)))))
+
+  (defun str-trim (s)
+    (js-call (as-string s "") :trim))
+
+  (defun str-lower (s)
+    (js-call (as-string s "") :toLowerCase))
+
+  (defun str-upper (s)
+    (js-call (as-string s "") :toUpperCase))
+
+  (defun str-starts-with? (s prefix)
+    (truthy? (js-call (as-string s "") :startsWith (as-string prefix ""))))
+
+  (defun str-includes? (s needle)
+    (truthy? (js-call (as-string s "") :includes (as-string needle ""))))
+
+  (defun sha256-hex (text)
+    (let ((h (createHash "sha256")))
+      (js-call h :update (as-string text "") "utf8")
+      (js-call h :digest "hex")))
+
+  (defun new-id (prefix)
+    (let* ((buf (randomBytes 8))
+           (hex (js-call buf :toString "hex")))
+      (if (and (= (value-type prefix) "string") (> (js-length prefix) 0))
+          (str prefix "_" hex)
+        hex)))
+
+  (defun now-ms ()
+    (js-call globalThis.Date :now))
+
+  (defun now-sec ()
+    (Math/floor (/ (now-ms) 1000)))
+
+  (defun iso-now ()
+    (js-call (new globalThis.Date) :toISOString))
+
+  (defun sleep-ms (ms)
+    (if (and (= (value-type ms) "number") (> ms 0))
+        (new globalThis.Promise
+          (lambda (resolve)
+            (globalThis.setTimeout (lambda () (funcall resolve nil)) ms)))
+      (Promise/resolve nil)))
+
+  (defun estimate-tokens (text)
+    (let ((s (as-string text "")))
+      (if (= (js-length s) 0)
+          0
+        (let ((i 0)
+              (len (js-length s))
+              (units 0))
+          (while (< i len)
+            (let ((code (js-call s :charCodeAt i)))
+              (if (> code 127)
+                  (setq units (+ units 1.5))
+                (setq units (+ units 0.25))))
+            (setq i (1+ i)))
+          (let ((n (Math/ceil units)))
+            (if (< n 1) 1 n))))))
+
+  (defun chunk-string (text size)
+    (let* ((s (as-string text ""))
+           (step (if (and (= (value-type size) "number") (> size 0)) (Math/floor size) 16))
+           (chars (Array/from s))
+           (total (js-length chars))
+           (out (js-array))
+           (i 0))
+      (while (< i total)
+        (let ((end (Math/min total (+ i step))))
+          (js-call out :push (js-call (js-call chars :slice i end) :join ""))
+          (setq i end)))
+      out))
+
+  (defun safe-json-parse (text &rest __opt)
+    (let ((fallback (if (undefined? (aref __opt 0)) nil (aref __opt 0))))
+      (if (not (= (value-type text) "string"))
+          fallback
+        (try
+          (JSON/parse text)
+          (catch _e fallback)))))
+
+  (defun json-stringify (val &rest __opt)
+    (let ((pretty (if (undefined? (aref __opt 0)) false (truthy? (aref __opt 0)))))
+      (if pretty
+          (JSON/stringify val nil 2)
+        (JSON/stringify val))))
+
+  (defun read-body (req &rest __opt)
+    (let ((max-bytes (if (and (= (value-type (aref __opt 0)) "number") (> (aref __opt 0) 0))
+                         (aref __opt 0)
+                       16777216)))
+      (new globalThis.Promise
+        (lambda (resolve reject)
+          (let ((chunks (js-array))
+                (total 0)
+                (done false))
+            (js-call req :on "data"
+              (lambda (chunk)
+                (unless done
+                  (let* ((buf (if (Buffer/isBuffer chunk) chunk (Buffer/from chunk)))
+                         (len (get buf :length)))
+                    (setq total (+ total len))
+                    (if (> total max-bytes)
+                        (progn
+                          (setq done t)
+                          (funcall reject (new globalThis.Error "request body too large")))
+                      (js-call chunks :push buf))))))
+            (js-call req :on "end"
+              (lambda ()
+                (unless done
+                  (setq done t)
+                  (funcall resolve (js-call (Buffer/concat chunks) :toString "utf8")))))
+            (js-call req :on "error"
+              (lambda (err)
+                (unless done
+                  (setq done t)
+                  (funcall reject err)))))))))
+
+  (defun normalize-headers (raw)
+    (let ((out (js-object)))
+      (when (present? raw)
+        (let ((keys (Object/keys raw))
+              (i 0))
+          (while (< i (js-length keys))
+            (let* ((k (aref keys i))
+                   (v (aref raw k))
+                   (lk (str-lower k)))
+              (when (present? v)
+                (put out lk (if (Array/isArray v) (js-call v :join ", ") (str v)))))
+            (setq i (1+ i)))))
+      out))
+
+  (defun extract-api-key (headers query)
+    (let ((auth (get headers "authorization"))
+          (xapi (get headers "x-api-key"))
+          (xgoog (get headers "x-goog-api-key"))
+          (qkey (when (present? query) (js-call query :get "key"))))
+      (cond
+        ((and (= (value-type auth) "string") (> (js-length auth) 0))
+         (let ((trimmed (str-trim auth)))
+           (if (str-starts-with? (str-lower trimmed) "bearer ")
+               (str-trim (js-call trimmed :slice 7))
+             trimmed)))
+        ((and (= (value-type xapi) "string") (> (js-length xapi) 0))
+         (str-trim xapi))
+        ((and (= (value-type xgoog) "string") (> (js-length xgoog) 0))
+         (str-trim xgoog))
+        ((and (= (value-type qkey) "string") (> (js-length qkey) 0))
+         (str-trim qkey))
+        (t ""))))
+
+  (defun set-cors-headers (res)
+    (js-call res :setHeader "Access-Control-Allow-Origin" "*")
+    (js-call res :setHeader "Access-Control-Allow-Methods" "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    (js-call res :setHeader "Access-Control-Allow-Headers" "Content-Type, Authorization, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, x-fakellm-fault, x-fakellm-delay-ms, Last-Event-ID"))
+
+  (defun write-json (res status obj &rest __opt)
+    (let ((extra-headers (if (undefined? (aref __opt 0)) nil (aref __opt 0))))
+      (set-cors-headers res)
+      (js-call res :setHeader "Content-Type" "application/json; charset=utf-8")
+      (when (present? extra-headers)
+        (let ((keys (Object/keys extra-headers))
+              (i 0))
+          (while (< i (js-length keys))
+            (let* ((k (aref keys i))
+                   (v (aref extra-headers k)))
+              (when (present? v)
+                (js-call res :setHeader k (str v))))
+            (setq i (1+ i)))))
+      (put res :statusCode status)
+      (js-call res :end (JSON/stringify obj))))
+
+  (defun start-sse (res &rest __opt)
+    (let ((extra-headers (if (undefined? (aref __opt 0)) nil (aref __opt 0))))
+      (set-cors-headers res)
+      (js-call res :setHeader "Content-Type" "text/event-stream; charset=utf-8")
+      (js-call res :setHeader "Cache-Control" "no-cache, no-transform")
+      (js-call res :setHeader "Connection" "keep-alive")
+      (js-call res :setHeader "X-Accel-Buffering" "no")
+      (when (present? extra-headers)
+        (let ((keys (Object/keys extra-headers))
+              (i 0))
+          (while (< i (js-length keys))
+            (let* ((k (aref keys i))
+                   (v (aref extra-headers k)))
+              (when (present? v)
+                (js-call res :setHeader k (str v))))
+            (setq i (1+ i)))))
+      (put res :statusCode 200)
+      (when (= (value-type (get res :flushHeaders)) "function")
+        (js-call res :flushHeaders))))
+
+  (defun write-sse-data (res data)
+    (unless (truthy? (get res :writableEnded))
+      (let ((payload (if (= (value-type data) "string") data (JSON/stringify data))))
+        (js-call res :write (str "data: " payload "\n\n")))))
+
+  (defun write-sse-event (res event data)
+    (unless (truthy? (get res :writableEnded))
+      (let ((payload (if (= (value-type data) "string") data (JSON/stringify data))))
+        (js-call res :write (str "event: " event "\ndata: " payload "\n\n")))))
+
+  (defun destroy-stream-socket (res)
+    (try
+      (let ((sock (get res :socket)))
+        (when (present? sock)
+          (js-call sock :destroy)))
+      (catch _e nil))
+    (try
+      (unless (truthy? (get res :writableEnded))
+        (js-call res :end))
+      (catch _e nil)))
+
+  (export truthy? present? as-string str-trim str-lower str-upper
+          str-starts-with? str-includes? sha256-hex new-id now-ms now-sec
+          iso-now sleep-ms estimate-tokens chunk-string safe-json-parse
+          json-stringify read-body normalize-headers extract-api-key
+          set-cors-headers write-json start-sse write-sse-data write-sse-event
+          destroy-stream-socket))

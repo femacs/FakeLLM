@@ -1,0 +1,24 @@
+{
+  "mode": "virtual",
+  "rules": [
+    {
+      "id": "retry-after-429",
+      "match": { "prompt_contains": "[RETRY_429]" },
+      "fault": { "status": 429, "retry_after": 1, "message": "Rate limit exceeded (simulated)" },
+      "fail_times": 2,
+      "response": { "text": "Recovered after two 429 responses." }
+    },
+    {
+      "id": "auth-401",
+      "match": { "prompt_contains": "[ERR_401]" },
+      "fault": { "status": 401, "code": "invalid_api_key", "message": "Invalid API key (simulated)" }
+    },
+    {
+      "id": "drop-once",
+      "match": { "prompt_contains": "[DROP_ONCE]" },
+      "fault": { "status": 200, "stream_fault": "mid-stream-drop", "drop_after_chunks": 1 },
+      "fail_times": 1,
+      "response": { "text": "Recovered after mid-stream drop." }
+    }
+  ]
+}

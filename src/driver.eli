@@ -1,0 +1,217 @@
+(module fakellm.driver
+  (import "node:child_process" spawn)
+  (import "./util.eli" truthy? present? as-string str-lower str-trim
+          str-includes? safe-json-parse sleep-ms)
+  (import "./types.eli" normalize-plan normalize-fault)
+  (import "./store.eli" consume-global-fault dequeue-item match-rule hold-request)
+
+  (defun extract-header-fault (store req)
+    (if (not (truthy? (get store :allow_trigger_headers)))
+        nil
+      (let* ((hdrs (get req :raw_headers))
+             (raw-fault (get hdrs "x-fakellm-fault"))
+             (raw-delay (get hdrs "x-fakellm-delay-ms"))
+             (delay (if (present? raw-delay) (globalThis.Number raw-delay) 0)))
+        (cond
+          ((present? raw-fault)
+           (let ((f (normalize-fault raw-fault)))
+             (when (and (present? f) (Number/isFinite delay) (> delay 0))
+               (put f :delay_ms delay))
+             (normalize-plan (js-object :fault f :source "header_fault") "header_fault")))
+          ((and (Number/isFinite delay) (> delay 0))
+           (js-object :__delay_only delay))
+          (t nil)))))
+
+  (defun parse-external-output (stdout source)
+    (let* ((trimmed (str-trim stdout))
+           (parsed (safe-json-parse trimmed nil)))
+      (if (and (present? parsed) (= (value-type parsed) "object")
+               (or (present? (get parsed :text))
+                   (present? (get parsed :thinking))
+                   (present? (get parsed :tool_calls))
+                   (present? (get parsed :fault))
+                   (present? (get parsed :content))))
+          (let ((src-obj (if (and (not (present? (get parsed :text))) (present? (get parsed :content)))
+                             (js-object :text (get parsed :content)
+                               :thinking (get parsed :thinking)
+                               :signature (get parsed :signature)
+                               :tool_calls (get parsed :tool_calls)
+                               :fault (get parsed :fault)
+                               :usage (get parsed :usage))
+                           parsed)))
+            (normalize-plan src-obj source))
+        (normalize-plan (js-object :text trimmed :source source) source))))
+
+  (defun run-cli-driver (cmd req timeout-ms)
+    (new globalThis.Promise
+      (lambda (resolve)
+        (let* ((child (spawn "sh" (js-array "-c" cmd)
+                        (js-object :stdio (js-array "pipe" "pipe" "pipe"))))
+               (out-chunks (js-array))
+               (err-chunks (js-array))
+               (done false)
+               (timer (globalThis.setTimeout
+                        (lambda ()
+                          (unless done
+                            (setq done t)
+                            (try (js-call child :kill "SIGTERM") (catch _e nil))
+                            (funcall resolve
+                              (normalize-plan
+                                (js-object :fault (js-object :status 504 :message (str "External driver timed out after " timeout-ms "ms")))
+                                "external"))))
+                        timeout-ms)))
+          (js-call (get child :stdout) :on "data"
+            (lambda (chunk) (js-call out-chunks :push chunk)))
+          (js-call (get child :stderr) :on "data"
+            (lambda (chunk) (js-call err-chunks :push chunk)))
+          (js-call child :on "error"
+            (lambda (err)
+              (unless done
+                (setq done t)
+                (globalThis.clearTimeout timer)
+                (funcall resolve
+                  (normalize-plan
+                    (js-object :fault (js-object :status 502 :message (str "External driver spawn error: " (get err :message))))
+                    "external")))))
+          (js-call child :on "close"
+            (lambda (code)
+              (unless done
+                (setq done t)
+                (globalThis.clearTimeout timer)
+                (let ((stdout (js-call (Buffer/concat out-chunks) :toString "utf8"))
+                      (stderr (js-call (Buffer/concat err-chunks) :toString "utf8")))
+                  (if (not (= code 0))
+                      (funcall resolve
+                        (normalize-plan
+                          (js-object :fault (js-object :status 502
+                                              :message (str "External driver exited " code ": " (str-trim (or stderr stdout)))))
+                          "external"))
+                    (funcall resolve (parse-external-output stdout "external")))))))
+          (let ((payload (JSON/stringify
+                           (js-object
+                             :id (get req :id)
+                             :provider (get req :provider)
+                             :model (get req :model)
+                             :system (get req :system)
+                             :messages (get req :messages)
+                             :tools (get req :tools)
+                             :last_user_text (get req :last_user_text)))))
+            (js-call (get child :stdin) :write payload)
+            (js-call (get child :stdin) :end))))))
+
+  (defasync run-webhook-driver (url req timeout-ms)
+    (let* ((controller (new globalThis.AbortController))
+           (timer (globalThis.setTimeout (lambda () (js-call controller :abort)) timeout-ms)))
+      (try
+        (let* ((resp (await (globalThis.fetch url
+                              (js-object
+                                :method "POST"
+                                :headers (js-object "Content-Type" "application/json")
+                                :body (JSON/stringify req)
+                                :signal (get controller :signal)))))
+               (body-text (await (js-call resp :text))))
+          (if (not (truthy? (get resp :ok)))
+              (normalize-plan
+                (js-object :fault (js-object :status (get resp :status)
+                                    :message (str "Webhook driver HTTP " (get resp :status) ": " body-text)))
+                "external")
+            (parse-external-output body-text "external")))
+        (catch err
+          (normalize-plan
+            (js-object :fault (js-object :status 502
+                                :message (str "Webhook driver error: " (or (get err :message) (str err)))))
+            "external"))
+        (finally
+          (globalThis.clearTimeout timer)))))
+
+  (defasync run-external-driver (store req)
+    (let* ((driver-url (get store :driver_url))
+           (driver-cmd (get store :driver_cmd))
+           (timeout-ms (or (get store :hold_timeout_ms) 120000)))
+      (cond
+        ((and (present? driver-url) (> (js-length driver-url) 0))
+         (await (run-webhook-driver driver-url req timeout-ms)))
+        ((and (present? driver-cmd) (> (js-length driver-cmd) 0))
+         (await (run-cli-driver driver-cmd req timeout-ms)))
+        (t
+         (normalize-plan
+           (js-object :fault (js-object :status 500
+                               :message "mode=external requires --driver-cmd or --driver-url (user-supplied open driver contract)"))
+           "external")))))
+
+  (defun virtual-respond (store req)
+    (let* ((prompt (as-string (get req :last_user_text) ""))
+           (lower-p (str-lower prompt))
+           (provider (get req :provider))
+           (model (get req :model))
+           (step (or (get req :step) 1))
+           (text (cond
+                   ((truthy? (get req :last_is_tool_result))
+                    (let* ((msgs (get req :messages))
+                           (last (aref msgs (- (js-length msgs) 1)))
+                           (tool-out (js-call (as-string (get last :text) "") :slice 0 240)))
+                      (str "[FakeLLM:" provider "/" model " step=" step "] Observed tool result: " tool-out)))
+                   ((str-includes? lower-p "markdown")
+                    (str "# FakeLLM Markdown Sample\n\n"
+                         "> Verified via `" provider "` / `" model "`\n\n"
+                         "> [!NOTE]\n> Deterministic callout body.\n\n"
+                         "| Item | Status |\n| --- | :---: |\n| Stream | OK |\n| 中文对齐 | 完成 |\n\n"
+                         "````markdown\n```python\nprint(\"nested fence ok\")\n```\n````\n\n"
+                         "See [Example](https://example.com) and inline math $x + 1$ with price \\$100."))
+                   (t
+                    (str "[FakeLLM:" provider "/" model " step=" step "] Echo: " prompt))))
+           (thinking (if (or (= provider "deepseek")
+                             (= provider "anthropic")
+                             (= provider "gemini")
+                             (present? (get req :reasoning_effort))
+                             (present? (get req :thinking_budget)))
+                         (str "Analyzing step " step " on " provider " (" model ").")
+                       "")))
+      (normalize-plan
+        (js-object
+          :source "virtual"
+          :text text
+          :thinking thinking
+          :signature (if (> (js-length thinking) 0) (str "sig_virtual_" step) "")
+          :chunk_size 16
+          :chunk_delay_ms (or (get store :default_chunk_delay_ms) 0)
+          :ttft_delay_ms (or (get store :default_latency_ms) 0))
+        "virtual")))
+
+  (defasync resolve-response (store req)
+    (let* ((expected (as-string (get store :expected_api_key) ""))
+           (actual (as-string (get req :api_key_value) ""))
+           (header-hit (extract-header-fault store req))
+           (delay-only (if (and (present? header-hit) (= (value-type (get header-hit :__delay_only)) "number"))
+                           (get header-hit :__delay_only)
+                         0)))
+      (when (> delay-only 0)
+        (await (sleep-ms delay-only)))
+      (cond
+        ((and (> (js-length expected) 0) (not (= actual expected)))
+         (normalize-plan
+           (js-object :fault (js-object :status 401
+                               :message "Incorrect API key provided."))
+           "auth"))
+        ((and (present? header-hit) (= delay-only 0))
+         header-hit)
+        (t
+         (let ((gf (consume-global-fault store)))
+           (if (present? gf)
+               gf
+             (let ((queued (dequeue-item store)))
+               (if (present? queued)
+                   queued
+                 (let ((ruled (match-rule store req)))
+                   (if (present? ruled)
+                       ruled
+                     (let ((mode (str-lower (as-string (get store :mode) "virtual"))))
+                       (cond
+                         ((or (= mode "mcp") (= mode "manual"))
+                          (await (hold-request store req (get store :hold_timeout_ms))))
+                         ((= mode "external")
+                          (await (run-external-driver store req)))
+                         (t
+                          (virtual-respond store req))))))))))))))
+
+  (export resolve-response parse-external-output virtual-respond))

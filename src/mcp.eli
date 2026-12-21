@@ -1,0 +1,280 @@
+(module fakellm.mcp
+  (import "node:readline" createInterface)
+  (import "./util.eli" truthy? present? as-string str-lower safe-json-parse
+          read-body write-json)
+  (import "./store.eli" status-snapshot list-requests get-request list-pending
+          wait-pending resolve-pending enqueue-item add-rule set-global-fault
+          register-driver load-scenario-object reset-store)
+
+  (defconst MCP_PROTOCOL_VERSION "2024-11-05")
+
+  (defconst MCP_TOOLS
+    (js-array
+      (js-object :name "fakellm_status"
+        :description "Return FakeLLM server mode, counters, queue/rule counts, pending request IDs, and base URL."
+        :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_list_requests"
+        :description "List recent captured LLM requests with provider, model, status, and previews."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :limit (js-object :type "integer")
+                                     :provider (js-object :type "string"))))
+      (js-object :name "fakellm_get_request"
+        :description "Fetch the full canonical request and recorded metadata for a specific request ID."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object :id (js-object :type "string"))
+                       :required (js-array "id")))
+      (js-object :name "fakellm_list_pending"
+        :description "List incoming LLM requests currently held awaiting an external MCP response."
+        :inputSchema (js-object :type "object" :properties (js-object)))
+      (js-object :name "fakellm_wait_pending"
+        :description "Long-poll until an incoming LLM request arrives in mcp/manual mode."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object :timeout_ms (js-object :type "integer"))))
+      (js-object :name "fakellm_respond"
+        :description "Fulfill a held pending LLM request with text, thinking, signature, tool_calls, usage, or a fault error."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :id (js-object :type "string")
+                                     :text (js-object :type "string")
+                                     :thinking (js-object :type "string")
+                                     :signature (js-object :type "string")
+                                     :tool_calls (js-object :type "array")
+                                     :finish_reason (js-object :type "string")
+                                     :usage (js-object :type "object")
+                                     :fault (js-object :type "object")
+                                     :chunk_size (js-object :type "integer")
+                                     :chunk_delay_ms (js-object :type "integer")
+                                     :ttft_delay_ms (js-object :type "integer"))
+                       :required (js-array "id")))
+      (js-object :name "fakellm_enqueue"
+        :description "Enqueue one or more scripted response or fault plans into the FIFO queue."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :item (js-object :type "object")
+                                     :items (js-object :type "array"))))
+      (js-object :name "fakellm_add_rule"
+        :description "Add a request matching rule returning a scripted response and/or fault (supports fail_times and remaining)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :id (js-object :type "string")
+                                     :match (js-object :type "object")
+                                     :response (js-object :type "object")
+                                     :fault (js-object :type "object")
+                                     :fail_times (js-object :type "integer")
+                                     :remaining (js-object :type "integer"))
+                       :required (js-array "match")))
+      (js-object :name "fakellm_set_fault"
+        :description "Set or clear a global fault injection rule (HTTP status, stream_fault, delay_ms, fail_times, or clear=true)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :status (js-object :type "integer")
+                                     :type (js-object :type "string")
+                                     :code (js-object :type "string")
+                                     :message (js-object :type "string")
+                                     :retry_after (js-object :type "integer")
+                                     :stream_fault (js-object :type "string")
+                                     :drop_after_chunks (js-object :type "integer")
+                                     :delay_ms (js-object :type "integer")
+                                     :fail_times (js-object :type "integer")
+                                     :clear (js-object :type "boolean"))))
+      (js-object :name "fakellm_set_mode"
+        :description "Switch FakeLLM mode between virtual, mcp, and external (optionally configuring user-supplied driver_cmd/driver_url)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :mode (js-object :type "string")
+                                     :driver_cmd (js-object :type "string")
+                                     :driver_url (js-object :type "string")
+                                     :expected_api_key (js-object :type "string"))
+                       :required (js-array "mode")))
+      (js-object :name "fakellm_register_driver"
+        :description "Register an AI tool peer (model-agnostic; works even when has_model=false) driving or testing against FakeLLM."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :id (js-object :type "string")
+                                     :tool (js-object :type "string")
+                                     :transport (js-object :type "string")
+                                     :has_model (js-object :type "boolean")
+                                     :role (js-object :type "string")
+                                     :notes (js-object :type "string"))))
+      (js-object :name "fakellm_load_scenario"
+        :description "Load a full scenario JSON object (mode, rules, queue, fault, api_key) at runtime."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :mode (js-object :type "string")
+                                     :api_key (js-object :type "string")
+                                     :rules (js-object :type "array")
+                                     :queue (js-object :type "array")
+                                     :fault (js-object :type "object"))))
+      (js-object :name "fakellm_connect_info"
+        :description "Return policy-compliant local loopback client & MCP driver connection info for an AI tool (no vendor credentials or underlying model required)."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :tool (js-object :type "string"))))
+      (js-object :name "fakellm_reset"
+        :description "Clear captured requests, queue, rules (unless keep_rules=true), prefix cache, drivers (unless keep_drivers=true), and pending items."
+        :inputSchema (js-object :type "object"
+                       :properties (js-object
+                                     :keep_rules (js-object :type "boolean")
+                                     :keep_drivers (js-object :type "boolean"))))))
+
+  (defun tool-result (payload &rest __opt)
+    (let ((is-err (if (undefined? (aref __opt 0)) false (truthy? (aref __opt 0)))))
+      (js-object
+        :content (js-array (js-object :type "text" :text (if (= (value-type payload) "string") payload (JSON/stringify payload nil 2))))
+        :isError is-err)))
+
+  (defasync call-mcp-tool (store name args)
+    (let ((a (if (and (present? args) (= (value-type args) "object")) args (js-object))))
+      (cond
+        ((= name "fakellm_status")
+         (tool-result (status-snapshot store)))
+        ((= name "fakellm_list_requests")
+         (tool-result (list-requests store a)))
+        ((= name "fakellm_get_request")
+         (let ((found (get-request store (as-string (get a :id) ""))))
+           (if (present? found)
+               (tool-result found)
+             (tool-result (js-object :error "request not found" :id (get a :id)) t))))
+        ((= name "fakellm_list_pending")
+         (tool-result (list-pending store)))
+        ((= name "fakellm_wait_pending")
+         (let ((timeout (if (= (value-type (get a :timeout_ms)) "number") (get a :timeout_ms) 30000)))
+           (let ((item (await (wait-pending store timeout))))
+             (tool-result (if (present? item) item (js-object :timeout t :pending nil))))))
+        ((= name "fakellm_respond")
+         (let* ((id (as-string (get a :id) ""))
+                (ok (resolve-pending store id a "mcp")))
+           (if ok
+               (tool-result (js-object :ok t :id id))
+             (tool-result (js-object :ok false :error "pending request not found" :id id) t))))
+        ((= name "fakellm_enqueue")
+         (let* ((payload (if (Array/isArray (get a :items)) (get a :items) (or (get a :item) a)))
+                (len (enqueue-item store payload)))
+           (tool-result (js-object :ok t :queue_length len))))
+        ((= name "fakellm_add_rule")
+         (tool-result (add-rule store a)))
+        ((= name "fakellm_set_fault")
+         (let ((spec (set-global-fault store a)))
+           (tool-result (js-object :ok t :global_fault spec))))
+        ((= name "fakellm_set_mode")
+         (let ((m (str-lower (as-string (get a :mode) "virtual"))))
+           (put store :mode m)
+           (when (not (undefined? (get a :driver_cmd)))
+             (put store :driver_cmd (if (present? (get a :driver_cmd)) (as-string (get a :driver_cmd)) nil)))
+           (when (not (undefined? (get a :driver_url)))
+             (put store :driver_url (if (present? (get a :driver_url)) (as-string (get a :driver_url)) nil)))
+           (when (not (undefined? (get a :expected_api_key)))
+             (put store :expected_api_key (as-string (get a :expected_api_key) "")))
+           (tool-result (status-snapshot store))))
+        ((= name "fakellm_register_driver")
+         (tool-result (register-driver store a)))
+        ((= name "fakellm_load_scenario")
+         (load-scenario-object store a)
+         (tool-result (status-snapshot store)))
+        ((= name "fakellm_connect_info")
+         (let* ((tool (str-lower (as-string (get a :tool) "generic")))
+                (base (let ((u (as-string (get store :base_url) "")))
+                        (if (> (js-length u) 0) u "http://127.0.0.1:8787"))))
+           (tool-result
+             (js-object
+               :tool tool
+               :simulated t
+               :requires_vendor_credentials false
+               :requires_underlying_model false
+               :policy_note "Tool-facing local simulation harness; never proxies vendor subscription quotas."
+               :client_endpoints (js-object
+                                   :openai_chat (str base "/v1/chat/completions")
+                                   :openai_responses (str base "/v1/responses")
+                                   :anthropic_messages (str base "/v1/messages")
+                                   :gemini_generate (str base "/v1beta/models/{model}:generateContent")
+                                   :deepseek_chat (str base "/deepseek/v1/chat/completions")
+                                   :models (str base "/v1/models"))
+               :driver_endpoints (js-object
+                                   :mcp_http (str base "/mcp")
+                                   :mcp_stdio "fakellm mcp --server <url>"
+                                   :admin_api (str base "/__fake/health")
+                                   :dashboard (str base "/__fake/ui"))))))
+        ((= name "fakellm_reset")
+         (reset-store store a)
+         (tool-result (js-object :ok t)))
+        (t
+         (tool-result (js-object :error (str "Unknown tool: " name)) t)))))
+
+  (defasync handle-jsonrpc (store msg)
+    (let ((id (get msg :id))
+          (method (as-string (get msg :method) ""))
+          (params (or (get msg :params) (js-object))))
+      (cond
+        ((or (= method "notifications/initialized") (= method "initialized"))
+         nil)
+        ((= method "initialize")
+         (js-object
+           :jsonrpc "2.0"
+           :id id
+           :result (js-object
+                     :protocolVersion MCP_PROTOCOL_VERSION
+                     :capabilities (js-object :tools (js-object))
+                     :serverInfo (js-object :name "fakellm" :version "0.1.0"))))
+        ((= method "ping")
+         (js-object :jsonrpc "2.0" :id id :result (js-object)))
+        ((= method "tools/list")
+         (js-object :jsonrpc "2.0" :id id :result (js-object :tools MCP_TOOLS)))
+        ((= method "tools/call")
+         (let* ((tname (as-string (get params :name) ""))
+                (targs (get params :arguments))
+                (res (await (call-mcp-tool store tname targs))))
+           (js-object :jsonrpc "2.0" :id id :result res)))
+        ((present? id)
+         (js-object
+           :jsonrpc "2.0"
+           :id id
+           :error (js-object :code -32601 :message (str "Method not found: " method))))
+        (t nil))))
+
+  (defasync handle-mcp-http (store req res)
+    (let* ((raw (await (read-body req)))
+           (msg (safe-json-parse raw nil)))
+      (if (not (present? msg))
+          (write-json res 400 (js-object :jsonrpc "2.0" :id nil :error (js-object :code -32700 :message "Parse error")))
+        (let ((reply (await (handle-jsonrpc store msg))))
+          (if (present? reply)
+              (write-json res 200 reply)
+            (progn
+              (put res :statusCode 202)
+              (js-call res :end)))))))
+
+  (defun start-mcp-stdio (store &rest __opt)
+    (let* ((remote-url (if (undefined? (aref __opt 0)) nil (aref __opt 0)))
+           (rl (createInterface (js-object :input (get globalThis.process :stdin) :terminal false))))
+      (js-call rl :on "line"
+        (lambda (line)
+          (let ((trimmed (js-call line :trim)))
+            (when (> (js-length trimmed) 0)
+              (let ((msg (safe-json-parse trimmed nil)))
+                (if (not (present? msg))
+                    (js-call (get globalThis.process :stdout) :write
+                      (str (JSON/stringify (js-object :jsonrpc "2.0" :id nil :error (js-object :code -32700 :message "Parse error"))) "\n"))
+                  (if (present? remote-url)
+                      (let ((target (str (js-call remote-url :replace (new globalThis.RegExp "/+$") "") "/mcp")))
+                        (js-call
+                          (globalThis.fetch target
+                            (js-object
+                              :method "POST"
+                              :headers (js-object "Content-Type" "application/json")
+                              :body trimmed))
+                          :then
+                          (lambda (resp)
+                            (when (not (= (get resp :status) 202))
+                              (js-call (js-call resp :text) :then
+                                (lambda (txt)
+                                  (when (> (js-length (js-call txt :trim)) 0)
+                                    (js-call (get globalThis.process :stdout) :write (str (js-call txt :trim) "\n")))))))))
+                    (js-call (handle-jsonrpc store msg) :then
+                      (lambda (reply)
+                        (when (present? reply)
+                          (js-call (get globalThis.process :stdout) :write
+                            (str (JSON/stringify reply) "\n"))))))))))))
+      rl))
+
+  (export MCP_TOOLS handle-jsonrpc handle-mcp-http start-mcp-stdio))

@@ -1,0 +1,198 @@
+(module fakellm.admin
+  (import "./util.eli" truthy? present? as-string str-lower str-starts-with?
+          safe-json-parse read-body set-cors-headers write-json)
+  (import "./store.eli" status-snapshot list-requests get-request list-pending
+          wait-pending resolve-pending enqueue-item clear-queue add-rule
+          clear-rules set-global-fault register-driver list-drivers
+          unregister-driver load-scenario-object reset-store)
+
+  (defconst DASHBOARD_HTML
+    (str
+      "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<title>FakeLLM Control Console</title>"
+      "<style>"
+      "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}"
+      "h1{margin:0 0 8px;font-size:22px;color:#38bdf8} .sub{color:#94a3b8;margin-bottom:18px;font-size:13px}"
+      ".grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}"
+      ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:16px}"
+      "button{background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:6px 10px;cursor:pointer;margin:2px;font-size:12px}"
+      "button:hover{background:#475569} .danger{background:#7f1d1d;border-color:#991b1b} .ok{background:#14532d;border-color:#166534}"
+      "input,textarea,select{background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:6px;padding:6px;width:100%;box-sizing:border-box;margin:4px 0}"
+      "table{width:100%;border-collapse:collapse;font-size:12px} th,td{text-align:left;padding:6px;border-bottom:1px solid #334155;vertical-align:top}"
+      ".badge{display:inline-block;padding:2px 6px;border-radius:4px;background:#0369a1;font-size:11px}"
+      "</style></head><body>"
+      "<h1>FakeLLM Control Console</h1>"
+      "<div class=\"sub\" id=\"status\">Loading...</div>"
+      "<div class=\"grid\">"
+      "<div class=\"card\"><h3>Mode &amp; Fault Injection</h3>"
+      "<div>Mode: "
+      "<button onclick=\"setMode('virtual')\">virtual</button>"
+      "<button onclick=\"setMode('mcp')\">mcp</button>"
+      "<button onclick=\"setMode('external')\">external</button>"
+      "<button class=\"danger\" onclick=\"resetAll()\">Reset Store</button></div>"
+      "<div style=\"margin-top:10px\">Quick Fault: "
+      "<button class=\"danger\" onclick=\"setFault({status:401,message:'Invalid API key'})\">401</button>"
+      "<button class=\"danger\" onclick=\"setFault({status:429,fail_times:2,message:'Rate limited'})\">429 x2</button>"
+      "<button class=\"danger\" onclick=\"setFault({status:500,fail_times:1,message:'Server error'})\">500 x1</button>"
+      "<button class=\"danger\" onclick=\"setFault({status:529,message:'Overloaded'})\">529</button>"
+      "<button class=\"danger\" onclick=\"setFault({status:200,stream_fault:'mid-stream-drop',drop_after_chunks:1})\">Drop</button>"
+      "<button class=\"danger\" onclick=\"setFault({status:200,stream_fault:'sse-error',message:'SSE error'})\">SSE Err</button>"
+      "<button class=\"ok\" onclick=\"clearFault()\">Clear Fault</button></div></div>"
+      "<div class=\"card\"><h3>Pending Held Requests (MCP / Manual)</h3><div id=\"pending\">None</div>"
+      "<h3 style=\"margin-top:14px\">Connected Tool Driver Peers</h3><div id=\"drivers\">None</div></div>"
+      "</div>"
+      "<div class=\"card\"><h3>Recent Requests <span class=\"badge\">X-FakeLLM-Simulated: true</span></h3><table><thead><tr><th>Time</th><th>Provider</th><th>Model</th><th>Status</th><th>Source</th><th>Prompt / Preview</th></tr></thead><tbody id=\"reqs\"></tbody></table></div>"
+      "<script>"
+      "async function api(p,o){const r=await fetch(p,o);return r.json();}"
+      "async function setMode(m){await api('/__fake/mode',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:m})});refresh();}"
+      "async function setFault(f){await api('/__fake/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(f)});refresh();}"
+      "async function clearFault(){await api('/__fake/fault',{method:'DELETE'});refresh();}"
+      "async function resetAll(){await api('/__fake/reset',{method:'POST'});refresh();}"
+      "async function reply(id){const txt=document.getElementById('r-'+id).value;await api('/__fake/pending/'+id+'/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt})});refresh();}"
+      "function esc(s){return String(s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}"
+      "async function refresh(){"
+      "const st=await api('/__fake/health');"
+      "document.getElementById('status').textContent='mode='+st.mode+' | requests='+st.requests_count+' | pending='+st.pending_count+' | queue='+st.queue_length+' | rules='+st.rules_count+' | fault='+(st.global_fault?JSON.stringify(st.global_fault.fault):'none');"
+      "const pend=await api('/__fake/pending');"
+      "document.getElementById('pending').innerHTML=pend.length?pend.map(p=>'<div><b>'+esc(p.id)+'</b> ('+esc(p.request.provider)+'/'+esc(p.request.model)+')<textarea id=\"r-'+esc(p.id)+'\" rows=\"2\" placeholder=\"Reply text...\"></textarea><button class=\"ok\" onclick=\"reply(\\''+esc(p.id)+'\\')\">Send Reply</button></div>').join(''):'None';"
+      "const drvs=st.drivers||[];"
+      "document.getElementById('drivers').innerHTML=drvs.length?drvs.map(d=>'<div><span class=\"badge\">'+esc(d.tool)+'</span> '+esc(d.transport)+' model='+(d.has_model?'yes':'none')+' <span style=\"color:#94a3b8\">'+esc(d.notes||'')+'</span></div>').join(''):'None';"
+      "const reqs=await api('/__fake/requests?limit=30');"
+      "document.getElementById('reqs').innerHTML=reqs.slice().reverse().map(r=>'<tr><td>'+esc((r.recorded_at||'').slice(11,19))+'</td><td><span class=\"badge\">'+esc(r.summary.provider)+'</span></td><td>'+esc(r.summary.model)+'</td><td>'+r.status+'</td><td>'+esc(r.source)+'</td><td>'+esc((r.summary.last_user_text||'').slice(0,80))+'</td></tr>').join('');"
+      "}"
+      "refresh();setInterval(refresh,1500);"
+      "</script></body></html>"))
+
+  (defasync handle-admin (store req res pathname query)
+    (let ((method (str-lower (as-string (get req :method) "GET"))))
+      (cond
+        ((or (= pathname "/") (= pathname "/__fake/ui"))
+         (set-cors-headers res)
+         (js-call res :setHeader "Content-Type" "text/html; charset=utf-8")
+         (put res :statusCode 200)
+         (js-call res :end DASHBOARD_HTML)
+         t)
+        ((= pathname "/__fake/health")
+         (write-json res 200 (status-snapshot store))
+         t)
+        ((and (= pathname "/__fake/requests") (= method "get"))
+         (let* ((lim-raw (js-call query :get "limit"))
+                (lim (if (present? lim-raw) (globalThis.Number lim-raw) 50))
+                (prov (js-call query :get "provider")))
+           (write-json res 200 (list-requests store (js-object :limit (if (Number/isFinite lim) lim 50) :provider prov))))
+         t)
+        ((str-starts-with? pathname "/__fake/requests/")
+         (let* ((id (js-call pathname :slice 17))
+                (found (get-request store id)))
+           (if (present? found)
+               (write-json res 200 found)
+             (write-json res 404 (js-object :error "request not found" :id id))))
+         t)
+        ((and (= pathname "/__fake/pending") (= method "get"))
+         (write-json res 200 (list-pending store))
+         t)
+        ((and (= pathname "/__fake/pending/wait") (= method "post"))
+         (let* ((raw (await (read-body req)))
+                (body (or (safe-json-parse raw nil) (js-object)))
+                (timeout (if (= (value-type (get body :timeout_ms)) "number") (get body :timeout_ms) 30000))
+                (item (await (wait-pending store timeout))))
+           (write-json res 200 (if (present? item) item (js-object :timeout t :pending nil))))
+         t)
+        ((and (str-starts-with? pathname "/__fake/pending/") (js-call pathname :endsWith "/respond") (= method "post"))
+         (let* ((rest (js-call pathname :slice 16))
+                (id (js-call rest :slice 0 (- (js-length rest) 8)))
+                (raw (await (read-body req)))
+                (body (safe-json-parse raw nil)))
+           (if (not (present? body))
+               (write-json res 400 (js-object :error "invalid JSON body"))
+             (if (resolve-pending store id body "manual")
+                 (write-json res 200 (js-object :ok t :id id))
+               (write-json res 404 (js-object :error "pending request not found" :id id)))))
+         t)
+        ((= pathname "/__fake/queue")
+         (cond
+           ((= method "delete")
+            (clear-queue store)
+            (write-json res 200 (js-object :ok t :queue_length 0)))
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (safe-json-parse raw nil)))
+              (if (not (present? body))
+                  (write-json res 400 (js-object :error "invalid JSON body"))
+                (let ((len (enqueue-item store body)))
+                  (write-json res 200 (js-object :ok t :queue_length len))))))
+           (t
+            (write-json res 200 (get store :queue))))
+         t)
+        ((= pathname "/__fake/rules")
+         (cond
+           ((= method "delete")
+            (clear-rules store)
+            (write-json res 200 (js-object :ok t :rules_count 0)))
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (safe-json-parse raw nil)))
+              (if (not (present? body))
+                  (write-json res 400 (js-object :error "invalid JSON body"))
+                (write-json res 200 (add-rule store body)))))
+           (t
+            (write-json res 200 (get store :rules))))
+         t)
+        ((= pathname "/__fake/fault")
+         (cond
+           ((= method "delete")
+            (set-global-fault store nil)
+            (write-json res 200 (js-object :ok t :global_fault nil)))
+           ((= method "post")
+            (let* ((raw (await (read-body req)))
+                   (body (safe-json-parse raw nil)))
+              (let ((spec (set-global-fault store body)))
+                (write-json res 200 (js-object :ok t :global_fault spec)))))
+           (t
+            (write-json res 200 (js-object :global_fault (get store :global_fault)))))
+         t)
+        ((and (= pathname "/__fake/drivers") (= method "get"))
+         (write-json res 200 (list-drivers store))
+         t)
+        ((and (= pathname "/__fake/drivers") (= method "post"))
+         (let* ((raw (await (read-body req)))
+                (body (or (safe-json-parse raw nil) (js-object))))
+           (write-json res 200 (register-driver store body)))
+         t)
+        ((and (str-starts-with? pathname "/__fake/drivers/") (= method "delete"))
+         (let ((id (js-call pathname :slice 16)))
+           (if (unregister-driver store id)
+               (write-json res 200 (js-object :ok t :id id))
+             (write-json res 404 (js-object :error "driver not found" :id id))))
+         t)
+        ((and (= pathname "/__fake/mode") (= method "post"))
+         (let* ((raw (await (read-body req)))
+                (body (or (safe-json-parse raw nil) (js-object))))
+           (when (present? (get body :mode))
+             (put store :mode (str-lower (as-string (get body :mode)))))
+           (when (not (undefined? (get body :driver_cmd)))
+             (put store :driver_cmd (if (present? (get body :driver_cmd)) (as-string (get body :driver_cmd)) nil)))
+           (when (not (undefined? (get body :driver_url)))
+             (put store :driver_url (if (present? (get body :driver_url)) (as-string (get body :driver_url)) nil)))
+           (when (not (undefined? (get body :expected_api_key)))
+             (put store :expected_api_key (as-string (get body :expected_api_key) "")))
+           (write-json res 200 (status-snapshot store)))
+         t)
+        ((and (= pathname "/__fake/scenario") (= method "post"))
+         (let* ((raw (await (read-body req)))
+                (body (safe-json-parse raw nil)))
+           (if (not (present? body))
+               (write-json res 400 (js-object :error "invalid JSON body"))
+             (progn
+               (load-scenario-object store body)
+               (write-json res 200 (status-snapshot store)))))
+         t)
+        ((and (= pathname "/__fake/reset") (= method "post"))
+         (let* ((raw (await (read-body req)))
+                (body (or (safe-json-parse raw nil) (js-object))))
+           (reset-store store body)
+           (write-json res 200 (status-snapshot store)))
+         t)
+        (t false))))
+
+  (export DASHBOARD_HTML handle-admin))
